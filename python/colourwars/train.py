@@ -1,7 +1,4 @@
-"""Training loop: alternates self-play data generation with network training,
-periodically evaluating the new network against the previous best and only
-promoting it if it actually wins more often. Checkpoints every iteration so
-runs can be resumed.
+"""Restart-safe training loop with immutable learner/champion identities.
 
 Usage:
     python -m colourwars.train --iterations 3 --games-per-iter 20 \
@@ -15,7 +12,12 @@ import json
 import math
 import os
 import random
+import sys
 import time
+import uuid
+from pathlib import Path
+
+from colourwars.gseries import apply_authoritative_config, generation_label, load_branch_config
 
 import numpy as np
 import torch
@@ -24,8 +26,20 @@ from torch.utils.data import DataLoader, Dataset
 
 from colourwars.board_symmetry import transform_policy, transform_state, valid_symmetries
 from colourwars.evaluate import EvalDistinctnessError, evaluate_vs_random, evaluate_vs_checkpoint_2p_paired
+from colourwars.evaluate import DEFAULT_MAX_CAP_RATE, _generate_distinct_random_openings
+from colourwars.experiment import (
+    ExperimentStore, TRAINING_REGIME_VERSION, atomic_json_write, atomic_torch_write,
+    capture_rng_state, load_into_training, load_legacy_weights, make_checkpoint_bundle,
+    restore_rng_state,
+)
+from colourwars.env import MAX_PLAYERS
 from colourwars.network import ColourWarsNet
 from colourwars.selfplay import TrainingExample, generate_selfplay_games, generate_selfplay_games_batched, play_one_game
+from colourwars.regime import (
+    EVALUATION_SEMANTICS_VERSION, GAME_TERMINATION_SEMANTICS,
+    HARD_MOVE_CAP_DEFAULT, TRAINING_REGIME_VERSION as CAP1200_TRAINING_REGIME,
+    validate_official_caps, validate_resume_cap_request,
+)
 
 CHECKPOINT_DIR = os.path.join(os.path.dirname(__file__), "checkpoints")
 TRAINING_LOG_PATH = os.path.join(CHECKPOINT_DIR, "training_log.jsonl")
@@ -100,6 +114,14 @@ def append_log(record: dict):
     os.makedirs(CHECKPOINT_DIR, exist_ok=True)
     with open(TRAINING_LOG_PATH, "a") as f:
         f.write(json.dumps(record) + "\n")
+
+
+def append_log_once(record: dict):
+    """Idempotent event append for crash recovery after a completed decision."""
+    event_id = record.get("evaluation_id")
+    if event_id and any(r.get("evaluation_id") == event_id for r in read_log()):
+        return
+    append_log(record)
 
 
 def read_log() -> list:
@@ -191,6 +213,7 @@ def train_epoch(net: ColourWarsNet, loader: DataLoader, optimizer, device) -> di
     total_policy_loss = 0.0
     total_value_loss = 0.0
     n_batches = 0
+    n_examples = 0
 
     for states, policies, values in loader:
         states = states.to(device)
@@ -203,6 +226,9 @@ def train_epoch(net: ColourWarsNet, loader: DataLoader, optimizer, device) -> di
         value_loss = F.mse_loss(pred_values, values)
         loss = policy_loss + value_loss
 
+        if not torch.isfinite(loss):
+            raise FloatingPointError("non-finite training loss")
+
         optimizer.zero_grad()
         loss.backward()
         optimizer.step()
@@ -210,20 +236,46 @@ def train_epoch(net: ColourWarsNet, loader: DataLoader, optimizer, device) -> di
         total_policy_loss += policy_loss.item()
         total_value_loss += value_loss.item()
         n_batches += 1
+        n_examples += states.shape[0]
 
     return {
         "policy_loss": total_policy_loss / max(n_batches, 1),
         "value_loss": total_value_loss / max(n_batches, 1),
+        "total_loss": (total_policy_loss + total_value_loss) / max(n_batches, 1),
+        "batches": n_batches,
+        "examples": n_examples,
     }
 
 
-def save_checkpoint(net: ColourWarsNet, path: str):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    torch.save(net.state_dict(), path)
-
-
-def load_checkpoint(net: ColourWarsNet, path: str, device):
-    net.load_state_dict(torch.load(path, map_location=device))
+def summarize_selfplay_games(games_examples, max_moves: int) -> dict:
+    """Compact persisted accounting derived without changing game execution."""
+    games = []
+    for index, game in enumerate(games_examples):
+        examples = game["examples"] if isinstance(game, dict) else game
+        length = len(examples)
+        first = examples[0]
+        n_players = int(np.argmax(first.state[MAX_PLAYERS + 2:MAX_PLAYERS + 5, 0, 0])) + 2
+        terminal = any(bool(np.any(ex.value[:n_players] == 1.0)) for ex in examples[-1:])
+        games.append({"game_index": index, "num_players": n_players, "plies": length,
+                      "terminal": terminal, "capped": length == max_moves and not terminal})
+    lengths = np.asarray([g["plies"] for g in games], dtype=np.int64)
+    by_players = {}
+    for n in (2, 3, 4):
+        selected_games = [g for g in games if g["num_players"] == n]
+        selected_lengths = [g["plies"] for g in selected_games]
+        by_players[str(n)] = {"games": len(selected_games), "terminal": sum(g["terminal"] for g in selected_games),
+                             "capped": sum(g["capped"] for g in selected_games),
+                             "mean_plies": float(np.mean(selected_lengths)) if selected_lengths else None,
+                             "median_plies": float(np.median(selected_lengths)) if selected_lengths else None,
+                             "examples": int(sum(selected_lengths))}
+    return {"games": games, "game_count": len(games), "total_examples": int(lengths.sum()),
+            "total_plies": int(lengths.sum()), "mean_plies": float(lengths.mean()),
+            "median_plies": float(np.median(lengths)),
+            "p75_plies": float(np.percentile(lengths, 75)), "p90_plies": float(np.percentile(lengths, 90)),
+            "p95_plies": float(np.percentile(lengths, 95)), "max_plies": int(lengths.max()),
+            "over_300": int((lengths > 300).sum()), "over_600": int((lengths > 600).sum()),
+            "over_900": int((lengths > 900).sum()), "capped": sum(g["capped"] for g in games),
+            "by_player_count": by_players}
 
 
 def generate_selfplay(net: ColourWarsNet, device, args, num_games: int, seed: int):
@@ -234,18 +286,20 @@ def generate_selfplay(net: ColourWarsNet, device, args, num_games: int, seed: in
         return generate_selfplay_games_rust(
             net, device, num_games,
             num_simulations=args.simulations, batch_size=args.selfplay_batch_size,
-            seed=seed,
+            max_moves=args.selfplay_max_moves, seed=seed,
         )
     elif args.selfplay_batch_size > 1:
         return generate_selfplay_games_batched(
             net, device, num_games,
             num_simulations=args.simulations, batch_size=args.selfplay_batch_size,
+            max_moves=args.selfplay_max_moves,
         )
     else:
         games_examples = []
         for g in range(num_games):
             n_players = random.choice([2, 3, 4])
-            examples = play_one_game(net, device, n_players, num_simulations=args.simulations)
+            examples = play_one_game(net, device, n_players, num_simulations=args.simulations,
+                                     max_moves=args.selfplay_max_moves)
             games_examples.append(examples)
         return games_examples
 
@@ -253,9 +307,9 @@ def generate_selfplay(net: ColourWarsNet, device, args, num_games: int, seed: in
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--iterations", type=int, default=3)
-    parser.add_argument("--games-per-iter", type=int, default=20)
+    parser.add_argument("--games-per-iter", type=int, default=None)
     parser.add_argument("--simulations", type=int, default=100)
-    parser.add_argument("--selfplay-batch-size", type=int, default=32,
+    parser.add_argument("--selfplay-batch-size", type=int, default=None,
                          help="number of self-play games run concurrently, batching their MCTS "
                               "leaf evaluations into one network call per round; 1 disables "
                               "batching and uses the original single-game path (python backend only)")
@@ -263,6 +317,8 @@ def main():
                          help="rust: colourwars_rs engine+MCTS (5.5x faster, correctness-verified "
                               "against the python engine across 700K+ plies). python: original "
                               "pure-Python path, kept for fallback/debugging.")
+    parser.add_argument("--selfplay-max-moves", type=int, default=None,
+                        help="total-ply hard safety cap; defaults to the active regime value")
     parser.add_argument("--epochs", type=int, default=4)
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--lr", type=float, default=1e-3)
@@ -282,7 +338,7 @@ def main():
                          help="train on a uniformly random D4 symmetry of each example every "
                               "epoch (see ReplayDataset) instead of always its original "
                               "orientation. Off by default - opt in explicitly.")
-    parser.add_argument("--replay-buffer-games", type=int, default=200,
+    parser.add_argument("--replay-buffer-games", type=int, default=None,
                          help="max self-play GAMES worth of examples kept in the replay buffer")
     parser.add_argument("--eval-games", type=int, default=100,
                          help="game count for the DIAGNOSTIC-ONLY vs-random check "
@@ -310,7 +366,7 @@ def main():
                               "slower Python single-game MCTS (evaluate.py wasn't part of the Rust "
                               "port) - 200 games/iteration at 100 sims is still small next to 1500 "
                               "self-play games/iteration.")
-    parser.add_argument("--eval-max-moves", type=int, default=300,
+    parser.add_argument("--eval-max-moves", type=int, default=None,
                          help="ply cap per paired-eval game before it's scored as a 0.5/0.5 draw "
                               "(engine-tournament adjudication convention - never discarded, so the "
                               "denominator can't silently shrink with however many games grind out)")
@@ -334,74 +390,214 @@ def main():
                               "training_log.jsonl directly) stays continuous instead of restarting "
                               "at 1 and colliding with existing iter_N.pt files")
     parser.add_argument("--prefill-games", type=int, default=0,
-                         help="generate this many extra self-play games from best.pt (mixed 2/3/4p, "
+                         help="generate this many extra self-play games from the new run's root model (mixed 2/3/4p, "
                               "same as any other self-play round) and seed the replay buffer with "
                               "them before the first iteration, instead of waiting several "
                               "iterations for it to fill back up on its own after a fresh process "
                               "start or a revert-to-best. Typically pass "
                               "replay-buffer-games minus games-per-iter, so combined with the "
                               "first iteration's own games the buffer is already at capacity.")
+    parser.add_argument("--experiment-root", default=os.path.join(CHECKPOINT_DIR, "experiment_v1"))
+    parser.add_argument("--run-id", default=None, help="new-run identity; generated when omitted")
+    parser.add_argument("--resume-from", default=None,
+                        help="explicit immutable model id/path/alias to branch from; unlike --resume this is explicit")
+    parser.add_argument("--import-legacy-root", default=None,
+                        help="weight-only historical checkpoint to establish as an ancestry-unknown root")
+    parser.add_argument("--max-eval-cap-rate", type=float, default=DEFAULT_MAX_CAP_RATE)
+    parser.add_argument("--eval-bootstrap-samples", type=int, default=10000)
+    parser.add_argument("--eval-confidence", type=float, default=0.95)
+    parser.add_argument("--promotion-practical-margin", type=float, default=0.0)
+    parser.add_argument("--allow-nondeterministic", action="store_true",
+                        help="opt out of deterministic PyTorch algorithms (recorded; weakens crash equivalence)")
+    parser.add_argument("--allow-cap-mismatch", action="store_true",
+                        help="research-only: permit different self-play/evaluation caps and record the mismatch")
+    parser.add_argument("--stop-after-selfplay", action="store_true",
+                        help="smoke-test hook: exit after the immutable self-play segment is saved")
+    parser.add_argument("--non-promotional", action="store_true",
+                        help="smoke/diagnostic run: evaluate and record, but never update evaluation_champion")
     args = parser.parse_args()
 
-    random.seed(args.seed)
-    np.random.seed(args.seed)
-    torch.manual_seed(args.seed)
+    explicit_args = {
+        name for name, flag in (("games_per_iter", "--games-per-iter"),
+                                ("replay_buffer_games", "--replay-buffer-games"),
+                                ("selfplay_batch_size", "--selfplay-batch-size"),
+                                ("selfplay_max_moves", "--selfplay-max-moves"),
+                                ("eval_max_moves", "--eval-max-moves"))
+        if any(x == flag or x.startswith(flag + "=") for x in sys.argv[1:])
+    }
+    # Generic defaults remain available for unrelated fresh/diagnostic runs.
+    # A configured G-series resume replaces these from its immutable branch record.
+    if args.games_per_iter is None: args.games_per_iter = 20
+    if args.replay_buffer_games is None: args.replay_buffer_games = 200
+    if args.selfplay_batch_size is None: args.selfplay_batch_size = 32
 
+    explicit_selfplay_cap = any(x == "--selfplay-max-moves" or x.startswith("--selfplay-max-moves=") for x in sys.argv)
+    explicit_evaluation_cap = any(x == "--eval-max-moves" or x.startswith("--eval-max-moves=") for x in sys.argv)
+    if args.selfplay_max_moves is None: args.selfplay_max_moves = HARD_MOVE_CAP_DEFAULT
+    if args.eval_max_moves is None: args.eval_max_moves = HARD_MOVE_CAP_DEFAULT
+    args.game_termination_semantics = GAME_TERMINATION_SEMANTICS
+    args.evaluation_semantics = EVALUATION_SEMANTICS_VERSION
+    args.training_regime = CAP1200_TRAINING_REGIME
+    validate_official_caps(args.selfplay_max_moves, args.eval_max_moves, args.allow_cap_mismatch)
+
+    if sum(bool(x) for x in (args.resume, args.resume_from, args.import_legacy_root)) > 1:
+        parser.error("choose only one of --resume, --resume-from, or --import-legacy-root")
+    if not args.allow_nondeterministic:
+        os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+    random.seed(args.seed); np.random.seed(args.seed); torch.manual_seed(args.seed)
+    torch.use_deterministic_algorithms(not args.allow_nondeterministic)
+    if hasattr(torch.backends, "cudnn"):
+        torch.backends.cudnn.benchmark = False
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Using device: {device}")
-
+    store = ExperimentStore(args.experiment_root)
+    repo_root = Path(__file__).resolve().parents[2]
     net = ColourWarsNet().to(device)
-    best_path = os.path.join(CHECKPOINT_DIR, "best.pt")
-    if args.resume and os.path.exists(best_path):
-        print(f"Resuming from {best_path}")
-        load_checkpoint(net, best_path, device)
-    else:
-        os.makedirs(CHECKPOINT_DIR, exist_ok=True)
-        save_checkpoint(net, best_path)
+    optimizer = torch.optim.Adam(net.parameters(), lr=args.lr, weight_decay=1e-4)
 
-    def make_optimizer():
-        return torch.optim.Adam(net.parameters(), lr=args.lr, weight_decay=1e-4)
+    training_keys = ("epochs", "batch_size", "lr", "lr_decay_gamma", "lr_decay_every",
+                     "lr_decay_start_iteration", "symmetry_augment", "replay_buffer_games",
+                     "allow_nondeterministic")
+    selfplay_keys = ("games_per_iter", "simulations", "selfplay_batch_size", "selfplay_backend", "seed",
+                     "selfplay_max_moves", "game_termination_semantics", "training_regime")
+    evaluation_keys = ("eval_games", "eval_openings", "opening_plies", "opening_temperature",
+                       "eval_simulations", "eval_max_moves", "eval_backend", "eval_batch_size",
+                       "evaluation_semantics", "game_termination_semantics",
+                       "max_eval_cap_rate", "eval_bootstrap_samples", "eval_confidence",
+                       "promotion_practical_margin")
+    def selected(keys): return {k: getattr(args, k) for k in keys}
+    def identity(bundle): return {
+        "model_id": bundle["model_id"], "model_content_hash": bundle["model_content_hash"],
+        "checkpoint_content_hash": bundle["checkpoint_content_hash"], "run_id": bundle["run_id"],
+        "learner_generation": bundle["learner_generation"],
+    }
 
-    optimizer = make_optimizer()
-
-    replay_buffer = []  # list of games, each a list[TrainingExample]
-
-    if args.prefill_games > 0:
-        print(f"\nPrefilling the replay buffer with {args.prefill_games} self-play games "
-              f"from {'best.pt' if (args.resume and os.path.exists(best_path)) else 'the current network'} "
-              f"(mixed 2/3/4p, {args.simulations} sims/move) before the first iteration...")
-        t_prefill = time.time()
-        # Distinct from any real iteration's seed (args.seed * 1_000_003 + iteration)
-        # without ever going negative - the Rust seed parameter is unsigned.
-        prefill_examples = generate_selfplay(
-            net, device, args, args.prefill_games, seed=args.seed * 1_000_003 + 999_983
+    current = None
+    if args.resume:
+        current = store.load_checkpoint("learner_latest", map_location=device)
+        args.run_id = current["run_id"]
+        saved_sp_cap = current["selfplay_config"].get("selfplay_max_moves")
+        saved_ev_cap = current.get("evaluation_config", {}).get("eval_max_moves")
+        saved_term = current.get("game_termination_semantics")
+        if saved_sp_cap is None or saved_ev_cap is None or saved_term is None:
+            raise RuntimeError("checkpoint predates explicit cap semantics; create an explicit new regime branch")
+        validate_resume_cap_request(explicit=explicit_selfplay_cap, requested=args.selfplay_max_moves,
+                                    saved=saved_sp_cap, name="selfplay_max_moves")
+        validate_resume_cap_request(explicit=explicit_evaluation_cap, requested=args.eval_max_moves,
+                                    saved=saved_ev_cap, name="evaluation_max_moves")
+        # Continuation restores the recorded recipe; CLI defaults cannot silently change it.
+        for key, value in {**current["training_config"], **current["selfplay_config"],
+                           **current.get("evaluation_config", {})}.items():
+            if hasattr(args, key): setattr(args, key, value)
+        run_state = store.load_run_state(args.run_id)
+        branch_config = None
+        if run_state and run_state.get("branch_config"):
+            branch_config = load_branch_config(Path(run_state["branch_config"]))
+            if branch_config["configuration_hash"] != run_state.get("branch_config_hash"):
+                raise ValueError("run state points to the wrong immutable branch configuration")
+            apply_authoritative_config(args, branch_config, explicit_args)
+        validate_official_caps(args.selfplay_max_moves, args.eval_max_moves, args.allow_cap_mismatch)
+        torch.use_deterministic_algorithms(not args.allow_nondeterministic)
+        load_into_training(current, net, optimizer)
+        print(f"Resuming learner_latest {current['model_id']} generation {current['learner_generation']}")
+    elif args.resume_from:
+        source = store.load_checkpoint(args.resume_from, map_location=device)
+        load_into_training(source, net, optimizer)
+        args.run_id = args.run_id or f"run-{uuid.uuid4().hex}"
+        store.save_run_state({"run_id": args.run_id, "next_attempt_id": 1, "active_attempt": None,
+                              "branched_from_model_id": source["model_id"]})
+        # Give the branch its own resumable root identity. Reusing the source
+        # bundle directly would retain its old run_id, making a crash before
+        # the first candidate impossible to resume into this new run.
+        current = make_checkpoint_bundle(
+            net=net, optimizer=optimizer, run_id=args.run_id, attempt_id=0, learner_generation=0,
+            parent=source, training_config=selected(training_keys), selfplay_config=selected(selfplay_keys),
+            evaluation_config=selected(evaluation_keys), replay=list(source["replay"]),
+            replay_metadata=dict(source["replay_metadata"]), repo_root=repo_root,
         )
-        replay_buffer.extend(prefill_examples)
-        replay_buffer = replay_buffer[-args.replay_buffer_games:]
-        flat_prefill = sum(len(g) for g in replay_buffer)
-        print(f"Prefill done in {time.time() - t_prefill:.1f}s. "
-              f"Replay buffer: {len(replay_buffer)} games, {flat_prefill} examples.\n")
+        store.save_checkpoint(current)
+        store.update_alias("learner_latest", current)
+        store.update_alias("evaluation_champion", current)
+        print(f"Explicit branch {args.run_id} root {current['model_id']} from {source['model_id']}")
+    else:
+        legacy_source = None
+        if (store.aliases / "learner_latest.json").exists():
+            raise RuntimeError("experiment store already has learner_latest; use --resume, --resume-from, or a new --experiment-root")
+        if args.import_legacy_root:
+            weights, legacy_source = load_legacy_weights(args.import_legacy_root, map_location=device)
+            net.load_state_dict(weights)
+        args.run_id = args.run_id or f"run-{uuid.uuid4().hex}"
+        if store.load_run_state(args.run_id) is not None:
+            raise FileExistsError(f"run_id already exists: {args.run_id}")
+        store.save_run_state({"run_id": args.run_id, "next_attempt_id": 1, "active_attempt": None})
+        root_model_id = f"m-{uuid.uuid4().hex}"
+        initial_replay = []
+        initial_replay_meta = {"schema_version": 1, "game_count": 0, "segments": []}
+        if args.prefill_games > 0:
+            prefill_path = store.selfplay / args.run_id / "prefill.pt"
+            before = capture_rng_state()
+            games = generate_selfplay(net, device, args, args.prefill_games,
+                                      seed=args.seed * 1_000_003 + 999_983)
+            segment = {"schema_version": 1, "run_id": args.run_id, "attempt_id": 0,
+                       "source_model_id": root_model_id, "games": games,
+                       "rng_before": before, "rng_after": capture_rng_state()}
+            atomic_torch_write(prefill_path, segment)
+            initial_replay = [{"source_model_id": root_model_id, "attempt_id": 0,
+                               "segment": str(prefill_path), "game_index": gi,
+                               "examples": game} for gi, game in enumerate(games)]
+            initial_replay = initial_replay[-args.replay_buffer_games:]
+            initial_replay_meta = {"schema_version": 1, "game_count": len(initial_replay),
+                                   "segments": [str(prefill_path)]}
+        current = make_checkpoint_bundle(
+            net=net, optimizer=optimizer, run_id=args.run_id, attempt_id=0, learner_generation=0,
+            parent=None, training_config=selected(training_keys), selfplay_config=selected(selfplay_keys),
+            evaluation_config=selected(evaluation_keys),
+            replay=initial_replay, replay_metadata=initial_replay_meta,
+            repo_root=repo_root, legacy_source=legacy_source, model_id=root_model_id,
+        )
+        store.save_checkpoint(current)
+        for role in ("learner_latest", "evaluation_champion", "production"):
+            store.update_alias(role, current)
+        print(f"Created new run {args.run_id}, root model {current['model_id']}")
 
-    # best_elo is the Elo rating of whatever is currently best.pt. Seed from
-    # the existing log if it already has Elo history (e.g. resuming after
-    # this feature was added); otherwise anchor best.pt at INITIAL_ELO.
+    replay_buffer = store.materialize_replay(current)
+    replay_meta = dict(current["replay_metadata"])
     best_elo = INITIAL_ELO
-    for record in reversed(read_log()):
-        if "best_elo" in record:
-            best_elo = record["best_elo"]
-            break
-
-    # Self-play is always generated from the LATEST trained net, never reverted
-    # to best.pt. This is deliberate policy iteration (AlphaZero-style), not
-    # best-player gating: reverting on every non-promoted iteration (the old
-    # behaviour) meant self-play after iteration 11 was generated exclusively
-    # by the frozen iteration-11 network for 15 straight iterations - fitting
-    # a student to a fixed teacher instead of improving. win_rate_vs_best below
-    # is kept purely as a logged benchmark / what auto_deploy ships from
-    # best.pt; it no longer feeds back into which weights generate data.
 
     for i in range(args.iterations):
-        iteration = args.start_iteration + i
+        run_state = store.load_run_state(args.run_id)
+        active = run_state.get("active_attempt") if run_state else None
+        if active is None:
+            attempt_id = store.reserve_attempt(args.run_id)
+            generation_number = int(run_state.get("next_generation_number", current["learner_generation"] + 1))
+            schedule_iteration = int(run_state.get("next_schedule_iteration", generation_number))
+            legacy_iteration = (
+                args.start_iteration + i if args.start_iteration != 1
+                else current["learner_generation"] + 1
+            )
+            active = {"attempt_id": attempt_id, "stage": "reserved", "parent_model_id": current["model_id"],
+                      "learner_generation": current["learner_generation"] + 1,
+                      "generation_number": generation_number,
+                      "generation_label": generation_label(generation_number),
+                      "parent_generation_label": current.get("generation_label") or "I52",
+                      "schedule_iteration": schedule_iteration,
+                      "legacy_iteration": legacy_iteration, "started_at": time.time()}
+            store.set_attempt_stage(args.run_id, active)
+        else:
+            attempt_id = active["attempt_id"]
+            if "parent_model_id" not in active:  # crash between reservation and stage-detail write
+                active.update({"parent_model_id": current["model_id"],
+                               "learner_generation": current["learner_generation"] + 1,
+                               "generation_number": run_state.get("next_generation_number", 1),
+                               "generation_label": generation_label(run_state.get("next_generation_number", 1)),
+                               "parent_generation_label": current.get("generation_label") or "I52",
+                               "schedule_iteration": run_state.get("next_schedule_iteration", 53),
+                               "legacy_iteration": current["learner_generation"] + 1,
+                               "started_at": time.time()})
+                store.set_attempt_stage(args.run_id, active)
+            print(f"Recovering attempt {attempt_id} from stage {active['stage']}")
+        iteration = active.get("legacy_iteration", args.start_iteration + i)
+        schedule_iteration = active.get("schedule_iteration", iteration)
         t0 = time.time()
 
         print(f"\n=== Iteration {iteration} ({i + 1}/{args.iterations} this run) ===")
@@ -409,13 +605,47 @@ def main():
         print(f"Generating {args.games_per_iter} self-play games "
               f"({args.simulations} MCTS sims/move, batch size {args.selfplay_batch_size}, "
               f"backend={args.selfplay_backend})...")
-        games_examples = generate_selfplay(
-            net, device, args, args.games_per_iter, seed=args.seed * 1_000_003 + iteration
-        )
-        replay_buffer.extend(games_examples)
-        replay_buffer = replay_buffer[-args.replay_buffer_games:]
+        segment_path = store.selfplay / args.run_id / f"attempt-{attempt_id}.pt"
+        if active["stage"] == "reserved":
+            if segment_path.exists():
+                segment = torch.load(segment_path, map_location="cpu", weights_only=False)
+                if segment["attempt_id"] != attempt_id or segment["source_model_id"] != active["parent_model_id"]:
+                    raise ValueError("existing self-play segment identity mismatch")
+                games_examples = segment["games"]
+            else:
+                pre_rng = capture_rng_state()
+                games_examples = generate_selfplay(net, device, args, args.games_per_iter,
+                                                   seed=args.seed * 1_000_003 + attempt_id)
+                segment = {"schema_version": 1, "run_id": args.run_id, "attempt_id": attempt_id,
+                           "source_model_id": active["parent_model_id"], "games": games_examples,
+                           "rng_before": pre_rng, "rng_after": capture_rng_state(),
+                           "selfplay_summary": summarize_selfplay_games(games_examples, args.selfplay_max_moves)}
+                atomic_torch_write(segment_path, segment)
+                atomic_json_write(store.runs / args.run_id / "events" / f"attempt-{attempt_id}-selfplay.json",
+                                  segment["selfplay_summary"])
+            active.update({"stage": "selfplay_saved", "selfplay_segment": str(segment_path)})
+            store.set_attempt_stage(args.run_id, active)
+            if args.stop_after_selfplay:
+                print("Stopping after selfplay_saved as explicitly requested; resume is idempotent.")
+                return
+        else:
+            segment = torch.load(active["selfplay_segment"], map_location="cpu", weights_only=False)
+            games_examples = segment["games"]
+            if active["stage"] == "selfplay_saved": restore_rng_state(segment["rng_after"])
+        if active["stage"] in ("selfplay_saved", "training") and not any(
+            game.get("attempt_id") == attempt_id for game in replay_buffer
+        ):
+            restore_rng_state(segment["rng_after"])
+            replay_buffer.extend({"source_model_id": active["parent_model_id"], "attempt_id": attempt_id,
+                                  "segment": str(segment_path), "game_index": gi,
+                                  "examples": game} for gi, game in enumerate(games_examples))
+            replay_buffer = replay_buffer[-args.replay_buffer_games:]
+            replay_meta = {"schema_version": 1, "game_count": len(replay_buffer),
+                           "segments": sorted(set(replay_meta.get("segments", []) + [str(segment_path)]))}
+            active["stage"] = "training"
+            store.set_attempt_stage(args.run_id, active)
 
-        flat_examples = [ex for game in replay_buffer for ex in game]
+        flat_examples = [ex for game in replay_buffer for ex in game["examples"]]
         print(f"Self-play done in {time.time() - t0:.1f}s. "
               f"Replay buffer: {len(replay_buffer)} games, {len(flat_examples)} examples.")
 
@@ -423,7 +653,7 @@ def main():
         loader = DataLoader(dataset, batch_size=args.batch_size, shuffle=True)
 
         effective_lr = lr_for_iteration(
-            args.lr, iteration, args.lr_decay_start_iteration, args.lr_decay_every, args.lr_decay_gamma
+            args.lr, schedule_iteration, args.lr_decay_start_iteration, args.lr_decay_every, args.lr_decay_gamma
         )
         for pg in optimizer.param_groups:
             pg["lr"] = effective_lr
@@ -431,28 +661,106 @@ def main():
               f"gamma={args.lr_decay_gamma}, every={args.lr_decay_every}, "
               f"decay_start={args.lr_decay_start_iteration}, symmetry_augment={args.symmetry_augment})")
 
-        t1 = time.time()
-        for epoch in range(args.epochs):
-            stats = train_epoch(net, loader, optimizer, device)
-            print(f"  epoch {epoch + 1}/{args.epochs}: "
-                  f"policy_loss={stats['policy_loss']:.4f} value_loss={stats['value_loss']:.4f}")
-        print(f"Training done in {time.time() - t1:.1f}s.")
-
-        candidate_path = os.path.join(CHECKPOINT_DIR, f"iter_{iteration}.pt")
-        save_checkpoint(net, candidate_path)
+        recovered_candidate = store.find_attempt_checkpoint(args.run_id, attempt_id) if active["stage"] == "training" else None
+        if recovered_candidate is not None:
+            candidate = recovered_candidate
+            stats = candidate["training_metrics"]
+            active.update({"stage": "candidate_saved", "candidate_model_id": candidate["model_id"],
+                           "candidate_path": str(store.model_path(candidate["model_id"])), "stats": stats})
+            store.set_attempt_stage(args.run_id, active)
+            store.update_alias("learner_latest", candidate)
+        elif active["stage"] == "training":
+            t1 = time.time()
+            epoch_metrics = []
+            for epoch in range(args.epochs):
+                epoch_started = time.time()
+                stats = train_epoch(net, loader, optimizer, device)
+                stats.update({"epoch": epoch + 1, "runtime_sec": time.time() - epoch_started,
+                              "learning_rate": effective_lr})
+                epoch_metrics.append(dict(stats))
+                print(f"  epoch {epoch + 1}/{args.epochs}: policy_loss={stats['policy_loss']:.4f} value_loss={stats['value_loss']:.4f}")
+            stats = {**stats, "epochs": epoch_metrics, "training_runtime_sec": time.time() - t1}
+            candidate = make_checkpoint_bundle(
+                net=net, optimizer=optimizer, run_id=args.run_id, attempt_id=attempt_id,
+                learner_generation=active["learner_generation"], parent=current,
+                training_config=selected(training_keys), selfplay_config=selected(selfplay_keys),
+                evaluation_config=selected(evaluation_keys),
+                replay=replay_buffer, replay_metadata=replay_meta, repo_root=repo_root,
+                training_metrics=stats,
+                generation_number=active.get("generation_number"),
+                generation_label=active.get("generation_label"),
+                parent_generation_label=active.get("parent_generation_label"),
+                naming_series=run_state.get("naming_series"),
+                schedule_iteration=schedule_iteration,
+            )
+            candidate_path = store.save_checkpoint(candidate)
+            active.update({"stage": "candidate_saved", "candidate_model_id": candidate["model_id"],
+                           "candidate_path": str(candidate_path), "stats": stats})
+            store.set_attempt_stage(args.run_id, active)
+            store.update_alias("learner_latest", candidate)
+            print(f"Training done in {time.time() - t1:.1f}s; immutable candidate {candidate['model_id']}")
+        else:
+            candidate = store.load_checkpoint(active["candidate_model_id"], map_location=device)
+            load_into_training(candidate, net, optimizer)
+            replay_buffer = store.materialize_replay(candidate)
+            replay_meta = dict(candidate["replay_metadata"])
+            stats = active["stats"]
 
         t2 = time.time()
         print(f"Evaluating candidate vs previous best - GATING metric "
               f"({args.eval_openings} paired 2p openings, up to {2 * args.eval_openings} games, "
               f"{args.opening_plies} plies @ T={args.opening_temperature} then greedy, "
               f"{args.eval_simulations} sims/move, eval_backend={args.eval_backend})...")
+        champion = store.load_checkpoint("evaluation_champion", map_location=device)
+        opening_path = store.evaluations / args.run_id / f"attempt-{attempt_id}-openings.json"
+        result_path = store.evaluations / args.run_id / f"attempt-{attempt_id}-result.json"
+        evaluation_id = active.get("evaluation_id") or f"eval-{uuid.uuid4().hex}"
+        learner_rng_state = candidate["rng_state"]
+        if active["stage"] == "candidate_saved":
+            if opening_path.exists():
+                manifest = json.loads(opening_path.read_text())
+                if manifest["seed_state_source"] != candidate["model_id"]:
+                    raise ValueError("existing opening manifest model identity mismatch")
+                evaluation_id = manifest["evaluation_id"]
+            else:
+                openings = _generate_distinct_random_openings(args.eval_openings, args.opening_plies)
+                atomic_json_write(opening_path, {"schema_version": 2, "evaluation_id": evaluation_id,
+                                                 "promotion_eligible": not args.non_promotional,
+                                                 "seed_state_source": candidate["model_id"],
+                                                 "evaluation_semantics": args.evaluation_semantics,
+                                                 "game_termination_semantics": args.game_termination_semantics,
+                                                 "evaluation_max_moves": args.eval_max_moves,
+                                                 "openings": openings})
+            active.update({"stage": "opening_manifest_saved", "evaluation_id": evaluation_id,
+                           "opening_manifest": str(opening_path)})
+            store.set_attempt_stage(args.run_id, active)
+        openings = json.loads(opening_path.read_text())["openings"]
         try:
-            gating_result = evaluate_vs_checkpoint_2p_paired(
-                net, best_path, device, num_openings=args.eval_openings, num_simulations=args.eval_simulations,
-                opening_plies=args.opening_plies, opening_temperature=args.opening_temperature,
-                max_moves=args.eval_max_moves,
-                eval_backend=args.eval_backend, eval_batch_size=args.eval_batch_size,
-            )
+            if active["stage"] == "opening_manifest_saved":
+                if result_path.exists():
+                    gating_result = json.loads(result_path.read_text())
+                    if gating_result.get("evaluation_id") != evaluation_id:
+                        raise ValueError("existing evaluation result identity mismatch")
+                else:
+                    gating_result = evaluate_vs_checkpoint_2p_paired(
+                        net, str(store.model_path(champion["model_id"])), device,
+                        num_openings=args.eval_openings, num_simulations=args.eval_simulations,
+                        opening_plies=args.opening_plies, opening_temperature=args.opening_temperature,
+                        max_moves=args.eval_max_moves,
+                        eval_backend=args.eval_backend, eval_batch_size=args.eval_batch_size,
+                        openings=openings, bootstrap_seed=args.seed * 1_000_003 + attempt_id,
+                        bootstrap_samples=args.eval_bootstrap_samples, confidence=args.eval_confidence,
+                        max_cap_rate=args.max_eval_cap_rate, practical_margin=args.promotion_practical_margin,
+                        candidate_identity=identity(candidate), opponent_identity=identity(champion),
+                        raise_on_legacy_distinctness=False,
+                    )
+                    gating_result["evaluation_id"] = evaluation_id
+                    gating_result["promotion_eligible"] = not args.non_promotional
+                    atomic_json_write(result_path, gating_result)
+                active.update({"stage": "evaluation_saved", "evaluation_result": str(result_path)})
+                store.set_attempt_stage(args.run_id, active)
+            else:
+                gating_result = json.loads(result_path.read_text())
         except EvalDistinctnessError as e:
             # The gate refused to report a win rate - that's correct
             # behaviour, not a crash to propagate. e.result is the full
@@ -466,7 +774,11 @@ def main():
             # those mean completely different things (a gate that ran and
             # said no, vs a gate that never rendered a verdict at all) and
             # must not be conflated by anything reading the log later.
-            breakdown_path = write_eval_breakdown(iteration, e.result)
+            failed_result = dict(e.result)
+            failed_result.update({"evaluation_id": evaluation_id, "candidate_identity": identity(candidate),
+                                  "opponent_identity": identity(champion), "status": "inconclusive"})
+            atomic_json_write(result_path, failed_result)
+            breakdown_path = str(result_path)
             gate_error_message = (
                 f"Iteration {iteration}: eval gate REFUSED to report a win rate - {e} "
                 f"Full per-opening breakdown (including every played game's canonical_key) "
@@ -477,7 +789,9 @@ def main():
             )
             print(f"\n*** {gate_error_message} ***\n")
             iter_time = time.time() - t0
-            append_log({
+            atomic_json_write(store.runs / args.run_id / "events" / f"{evaluation_id}.json", {
+                "run_id": args.run_id, "attempt_id": attempt_id, "evaluation_id": evaluation_id,
+                "model_id": candidate["model_id"], "parent_model_id": candidate["parent_model_id"],
                 "iteration": iteration,
                 "timestamp": time.time(),
                 "games": args.games_per_iter,
@@ -497,6 +811,10 @@ def main():
                 "best_elo": best_elo,
             })
             print(f"Iteration total time: {iter_time:.1f}s")
+            active.update({"stage": "complete", "evaluation_id": evaluation_id})
+            store.set_attempt_stage(args.run_id, None)
+            current = candidate
+            restore_rng_state(learner_rng_state)
             continue
 
         win_rate_vs_best = gating_result["win_rate"]
@@ -534,10 +852,12 @@ def main():
               f"{gating_result['distinct_final']} of {gating_result['attempted']} distinct at final "
               f"position ({gating_final_ratio:.1%})")
 
-        write_eval_breakdown(iteration, gating_result)
+        # The immutable-ID evaluation result above is authoritative. Historical
+        # eval_breakdown_iterN.json files are intentionally never overwritten.
 
         win_rate_vs_random = evaluate_vs_random(
-            net, device, num_games=args.eval_games, num_simulations=args.eval_simulations
+            net, device, num_games=args.eval_games, num_simulations=args.eval_simulations,
+            max_moves=args.eval_max_moves,
         )
         print(f"Candidate win rate vs random baseline: {win_rate_vs_random:.1%}")
         print(f"Eval done in {time.time() - t2:.1f}s.")
@@ -550,24 +870,31 @@ def main():
         # evaluate_vs_checkpoint's own docstring: at exact parity a
         # 2/3/4-blended rate's baseline is 1/num_players, not 50%).
         candidate_elo = best_elo + win_rate_to_elo_diff(win_rate_vs_best)
-        print(f"Candidate Elo estimate: {candidate_elo:.0f} (best.pt is {best_elo:.0f})")
+        print(f"Candidate Elo estimate: {candidate_elo:.0f} (evaluation_champion is {best_elo:.0f})")
 
-        promoted = win_rate_vs_best > 0.55
+        gate = gating_result["gate"]
+        gate_would_promote = bool(gate["promoted"])
+        promoted = gate_would_promote and not args.non_promotional
         if promoted:
-            print("Candidate is stronger (2p paired gating) -> promoting to best.pt "
-                  "(benchmark/deploy checkpoint only - self-play already continues from "
-                  "the latest net either way)")
-            save_checkpoint(net, best_path)
+            print("Candidate is statistically stronger on the healthy paired gate -> "
+                  "updating evaluation_champion (production remains unchanged)")
+            store.update_alias("evaluation_champion", candidate)
             best_elo = candidate_elo
         else:
-            print("Candidate did not beat previous best by 55% margin on the 2p paired gating "
-                  "metric (logged only - self-play continues from this net next iteration, no revert).")
+            print(f"Gate status={gate['status']} (CI={gate['confidence_interval']}, "
+                  f"cap_rate={gate['cap_rate']:.1%}); learner_latest remains this candidate, no revert.")
 
         iter_time = time.time() - t0
         print(f"Iteration total time: {iter_time:.1f}s")
 
         record = {
+            "run_id": args.run_id, "attempt_id": attempt_id,
+            "learner_generation": candidate["learner_generation"],
+            "model_id": candidate["model_id"], "model_content_hash": candidate["model_content_hash"],
+            "parent_model_id": candidate["parent_model_id"], "evaluation_id": evaluation_id,
             "iteration": iteration,
+            "promotion_eligible": not args.non_promotional,
+            "gate_would_promote": gate_would_promote,
             "timestamp": time.time(),
             "games": args.games_per_iter,
             "examples_in_buffer": len(flat_examples),
@@ -578,7 +905,8 @@ def main():
             # incidental field presence (the old check inferred this from
             # win_rate_vs_best_multiplayer existing, which broke once that
             # field stopped being written here; see this commit).
-            "gating_harness": "2p_paired_v1",
+            "gating_harness": gate["gate_version"], "evaluation_status": gate["status"],
+            "evaluation_health": gate["health_status"], "paired_confidence_interval": gate["confidence_interval"],
             "win_rate_vs_best": win_rate_vs_best,
             "win_rate_vs_best_wins": gating_result["wins"],
             "win_rate_vs_best_draws": gating_result["draws"],
@@ -608,12 +936,19 @@ def main():
             "elo": candidate_elo,
             "best_elo": best_elo,
         }
-        append_log(record)
+        atomic_json_write(store.runs / args.run_id / "events" / f"{evaluation_id}.json", record)
+        current = candidate
+        active.update({"stage": "complete", "promoted": promoted})
+        completed_state = store.load_run_state(args.run_id)
+        if completed_state.get("naming_series") == "G":
+            completed_state["next_generation_number"] = active["generation_number"] + 1
+            completed_state["next_schedule_iteration"] = active["schedule_iteration"] + 1
+            store.save_run_state(completed_state)
+        store.set_attempt_stage(args.run_id, None)
+        restore_rng_state(learner_rng_state)
 
-        history = read_log()
-        warning = check_stagnation(history)
-        if warning:
-            print(f"\n*** {warning} ***\n")
+        # Historical training_log.jsonl is legacy/read-only for new-format
+        # runs. Immutable-ID events live under runs/<run_id>/events instead.
 
 
 if __name__ == "__main__":

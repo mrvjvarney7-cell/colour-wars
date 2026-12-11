@@ -17,6 +17,7 @@ from colourwars.env import MAX_PLAYERS, NUM_PLANES
 from colourwars.game import ROWS, COLS
 from colourwars.network import ColourWarsNet
 from colourwars.selfplay import TrainingExample
+from colourwars.regime import HARD_MOVE_CAP_DEFAULT
 
 
 def _make_numpy_forward_fn(net: ColourWarsNet, device: torch.device):
@@ -42,7 +43,7 @@ def generate_selfplay_games_rust(
     batch_size: int = 32,
     player_counts=(2, 3, 4),
     temperature_moves: int = 10,
-    max_moves: int = 300,
+    max_moves: int = HARD_MOVE_CAP_DEFAULT,
     seed: int = 0,
 ) -> List[List[TrainingExample]]:
     forward_fn = _make_numpy_forward_fn(net, device)

@@ -17,6 +17,7 @@ from colourwars.batched_mcts import ForwardFn, make_local_forward_fn, run_batche
 from colourwars.env import MAX_PLAYERS, ColourWarsEnv
 from colourwars.mcts import Node, run_mcts, visit_count_policy
 from colourwars.network import ColourWarsNet
+from colourwars.regime import HARD_MOVE_CAP_DEFAULT
 
 
 @dataclass
@@ -52,7 +53,7 @@ def play_one_game(
     num_players: int,
     num_simulations: int = 100,
     temperature_moves: int = 10,
-    max_moves: int = 300,
+    max_moves: int = HARD_MOVE_CAP_DEFAULT,
 ) -> List[TrainingExample]:
     env = ColourWarsEnv(num_players)
     records = []  # (state_tensor, pi, mover_id, n_players)
@@ -113,7 +114,7 @@ def run_batched_selfplay_loop(
     batch_size: int = 32,
     player_counts=(2, 3, 4),
     temperature_moves: int = 10,
-    max_moves: int = 300,
+    max_moves: int = HARD_MOVE_CAP_DEFAULT,
 ) -> List[List[TrainingExample]]:
     """The throughput-oriented self-play driver: runs up to `batch_size` games
     at once, batching every game's pending MCTS leaf into one forward_fn call
@@ -186,7 +187,7 @@ def generate_selfplay_games_batched(
     batch_size: int = 32,
     player_counts=(2, 3, 4),
     temperature_moves: int = 10,
-    max_moves: int = 300,
+    max_moves: int = HARD_MOVE_CAP_DEFAULT,
 ) -> List[List[TrainingExample]]:
     """Single-process batched self-play: local in-process GPU forward_fn.
     See run_batched_selfplay_loop for the actual driver."""

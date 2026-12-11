@@ -19,6 +19,9 @@ rust/target/
 python/colourwars/checkpoints/
 python/colourwars/checkpoints_old_rule_*/
 
+# One-off evaluation result artifacts written next to the package
+python/best_vs_self_test.json
+
 # One-off manual analysis scripts (not part of the pipeline)
 python/colourwars/scratch_*.py
 

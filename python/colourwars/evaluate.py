@@ -7,6 +7,8 @@ win rate across games (2/3/4-player games mixed).
 
 from __future__ import annotations
 
+import hashlib
+import json
 import random
 
 import numpy as np
@@ -17,6 +19,14 @@ from colourwars.env import ColourWarsEnv
 from colourwars.game import COLS, ROWS, Cell
 from colourwars.mcts import run_mcts, visit_count_policy
 from colourwars.network import ColourWarsNet
+from colourwars.regime import (
+    EVALUATION_SEMANTICS_VERSION, GAME_TERMINATION_SEMANTICS, HARD_MOVE_CAP_DEFAULT,
+)
+
+
+def _load_model_state(path, device):
+    value = torch.load(path, map_location=device, weights_only=False)
+    return value["model_state"] if isinstance(value, dict) and "model_state" in value else value
 
 # How many random-opening attempts to allow per opening actually needed,
 # before giving up and raising rather than silently returning fewer than
@@ -40,6 +50,110 @@ MID_GAME_DISTINCTNESS_CHECKPOINT = 20
 # latter, so it catches a real collapse immediately without needing
 # precision, and won't fire on ordinary sampling variance in a healthy run.
 MIN_DISTINCTNESS_RATIO = 0.5
+EVALUATION_GATE_VERSION = "paired-bootstrap-v1"
+DEFAULT_MAX_CAP_RATE = 0.35
+DEFAULT_BOOTSTRAP_SAMPLES = 10_000
+
+
+def paired_bootstrap_interval(pair_scores, confidence=0.95, samples=DEFAULT_BOOTSTRAP_SAMPLES, seed=0):
+    """Reproducible percentile interval over opening clusters, not games."""
+    scores = np.asarray(pair_scores, dtype=np.float64)
+    if scores.ndim != 1 or len(scores) == 0:
+        raise ValueError("pair_scores must be a non-empty one-dimensional sequence")
+    if not 0 < confidence < 1 or samples < 1:
+        raise ValueError("invalid bootstrap confidence/sample count")
+    rng = np.random.default_rng(seed)
+    means = scores[rng.integers(0, len(scores), size=(samples, len(scores)))].mean(axis=1)
+    alpha = 1.0 - confidence
+    return float(np.quantile(means, alpha / 2)), float(np.quantile(means, 1 - alpha / 2))
+
+
+def _trajectory_hash(opening_actions, search_moves):
+    raw = json.dumps(list(opening_actions) + list(search_moves), separators=(",", ":")).encode("ascii")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def analyse_paired_results(openings_breakdown, *, confidence=0.95,
+                           bootstrap_samples=DEFAULT_BOOTSTRAP_SAMPLES,
+                           bootstrap_seed=0, max_cap_rate=DEFAULT_MAX_CAP_RATE,
+                           practical_margin=0.0):
+    """Statistics and gate verdict with one independent unit per opening."""
+    games = [g for opening in openings_breakdown for g in opening["games"]]
+    pair_scores = [sum(g["candidate_score"] for g in o["games"]) / 2.0 for o in openings_breakdown]
+    lower, upper = paired_bootstrap_interval(pair_scores, confidence, bootstrap_samples, bootstrap_seed)
+    capped = sum(not g["decided"] for g in games)
+    cap_rate = capped / len(games) if games else 0.0
+    seats = {}
+    for seat in (0, 1):
+        sg = [g for g in games if g["candidate_seat"] == seat]
+        seats[str(seat)] = {
+            "games": len(sg), "score": sum(g["candidate_score"] for g in sg) / len(sg) if sg else 0.0,
+            "wins": sum(g["candidate_score"] == 1 for g in sg),
+            "draws": sum(g["candidate_score"] == .5 for g in sg),
+            "losses": sum(g["candidate_score"] == 0 for g in sg),
+        }
+    first_scores = []
+    for g in games:
+        if g["candidate_score"] == .5:
+            first_scores.append(.5)
+        else:
+            first_won = (g["candidate_seat"] == 0 and g["candidate_score"] == 1) or (
+                g["candidate_seat"] == 1 and g["candidate_score"] == 0)
+            first_scores.append(1.0 if first_won else 0.0)
+    trajectory_hashes = [g.get("trajectory_hash") for g in games]
+    trajectory_hashes = [h for h in trajectory_hashes if h]
+    prefix_hashes = [hashlib.sha256(json.dumps(g.get("search_moves", [])[:12]).encode()).hexdigest() for g in games]
+    mate_identical = sum(
+        len(o["games"]) == 2 and o["games"][0].get("trajectory_hash") == o["games"][1].get("trajectory_hash")
+        for o in openings_breakdown
+    )
+    mate_identity_rate = mate_identical / len(openings_breakdown) if openings_breakdown else 0.0
+    cluster_mid = [tuple(g.get("mid20_key") for g in o["games"]) for o in openings_breakdown]
+    unique_cluster_mid = len(set(cluster_mid))
+    cluster_ratio = unique_cluster_mid / len(openings_breakdown) if openings_breakdown else 0.0
+    seat0_pair = np.asarray([o["games"][0]["candidate_score"] for o in openings_breakdown], dtype=float)
+    seat1_pair = np.asarray([o["games"][1]["candidate_score"] for o in openings_breakdown], dtype=float)
+    within_pair_correlation = None
+    if len(seat0_pair) > 1 and seat0_pair.std() > 0 and seat1_pair.std() > 0:
+        within_pair_correlation = float(np.corrcoef(seat0_pair, seat1_pair)[0, 1])
+    if cluster_ratio < 0.5 or mate_identity_rate > 0.5:
+        diversity_status = "failed"
+    elif cluster_ratio < 0.8 or mate_identity_rate > 0.2:
+        diversity_status = "suspicious"
+    else:
+        diversity_status = "healthy"
+    cap_healthy = cap_rate <= max_cap_rate
+    health_status = "healthy" if cap_healthy and diversity_status == "healthy" else "inconclusive"
+    statistically_stronger = lower > 0.5
+    practically_stronger = lower > 0.5 + practical_margin
+    promoted = health_status == "healthy" and statistically_stronger and practically_stronger
+    return {
+        "gate_version": EVALUATION_GATE_VERSION,
+        "null_hypothesis": "mean paired-opening candidate score <= 0.50",
+        "decision_rule": "promote iff healthy and CI lower bound > 0.50 + practical_margin",
+        "status": "promote" if promoted else ("inconclusive" if health_status != "healthy" else "do_not_promote"),
+        "promoted": promoted,
+        "statistically_stronger": statistically_stronger,
+        "practically_stronger": practically_stronger,
+        "practical_margin": practical_margin,
+        "number_of_openings": len(openings_breakdown),
+        "number_of_games": len(games),
+        "pair_scores": pair_scores,
+        "pair_mean_score": float(np.mean(pair_scores)),
+        "confidence": confidence,
+        "confidence_interval": {"lower": lower, "upper": upper, "method": "paired_percentile_bootstrap",
+                                "samples": bootstrap_samples, "seed": bootstrap_seed},
+        "capped_games": capped, "cap_rate": cap_rate, "max_cap_rate": max_cap_rate,
+        "seat_results": seats,
+        "first_seat_score": float(np.mean(first_scores)) if first_scores else 0.0,
+        "diversity": {"status": diversity_status, "unique_trajectory_count": len(set(trajectory_hashes)),
+                      "unique_search_prefix_count": len(set(prefix_hashes)),
+                      "pair_mate_identical_count": mate_identical, "pair_mate_identity_rate": mate_identity_rate,
+                      "unique_midgame_cluster_count": unique_cluster_mid,
+                      "midgame_cluster_uniqueness_ratio": cluster_ratio,
+                      "within_pair_result_correlation": within_pair_correlation},
+        "health_status": health_status,
+    }
 
 
 class EvalDistinctnessError(RuntimeError):
@@ -112,7 +226,8 @@ def _mcts_move(env: ColourWarsEnv, net: ColourWarsNet, device, num_simulations: 
     return int(np.argmax(pi))
 
 
-def _play_game(candidate_net, opponent_net_or_none, device, num_players, num_simulations, max_moves=300):
+def _play_game(candidate_net, opponent_net_or_none, device, num_players, num_simulations,
+               max_moves=HARD_MOVE_CAP_DEFAULT):
     env = ColourWarsEnv(num_players)
     candidate_seat = random.randrange(num_players)
 
@@ -130,17 +245,19 @@ def _play_game(candidate_net, opponent_net_or_none, device, num_players, num_sim
     return env.winner == candidate_seat if env.done else False
 
 
-def evaluate_vs_random(net: ColourWarsNet, device, num_games: int = 20, num_simulations: int = 50) -> float:
+def evaluate_vs_random(net: ColourWarsNet, device, num_games: int = 20, num_simulations: int = 50,
+                       max_moves: int = HARD_MOVE_CAP_DEFAULT) -> float:
     wins = 0
     for _ in range(num_games):
         n_players = random.choice([2, 3, 4])
-        if _play_game(net, None, device, n_players, num_simulations):
+        if _play_game(net, None, device, n_players, num_simulations, max_moves=max_moves):
             wins += 1
     return wins / num_games
 
 
 def evaluate_vs_checkpoint(
-    net: ColourWarsNet, checkpoint_path: str, device, num_games: int = 20, num_simulations: int = 50
+    net: ColourWarsNet, checkpoint_path: str, device, num_games: int = 20, num_simulations: int = 50,
+    max_moves: int = HARD_MOVE_CAP_DEFAULT,
 ) -> float:
     """Mixed 2/3/4-player win rate vs a checkpoint. Diagnostic only - NOT used
     for promotion (see evaluate_vs_checkpoint_2p_paired). At exact parity a
@@ -148,13 +265,13 @@ def evaluate_vs_checkpoint(
     blended number here is meaningless as a gating threshold; it's kept only
     as a logged sanity-check metric."""
     opponent = ColourWarsNet().to(device)
-    opponent.load_state_dict(torch.load(checkpoint_path, map_location=device))
+    opponent.load_state_dict(_load_model_state(checkpoint_path, device))
     opponent.eval()
 
     wins = 0
     for _ in range(num_games):
         n_players = random.choice([2, 3, 4])
-        if _play_game(net, opponent, device, n_players, num_simulations):
+        if _play_game(net, opponent, device, n_players, num_simulations, max_moves=max_moves):
             wins += 1
     return wins / num_games
 
@@ -225,7 +342,8 @@ def _generate_distinct_random_openings(num_openings: int, opening_plies: int) ->
 
 
 def _play_paired_2p_games(candidate_net: ColourWarsNet, opponent_net: ColourWarsNet, device,
-                           num_simulations: int, opening_actions: list, max_moves: int = 300) -> list:
+                           num_simulations: int, opening_actions: list,
+                           max_moves: int = HARD_MOVE_CAP_DEFAULT) -> list:
     """Replays one pre-generated opening twice from the identical position -
     once with the candidate seated first, once seated second - then finishes
     each game greedily (temperature 0, no root noise, matching KataGo's
@@ -254,11 +372,13 @@ def _play_paired_2p_games(candidate_net: ColourWarsNet, opponent_net: ColourWars
         for a in opening_actions:
             env = env.step(a)
         move_count = len(opening_actions)
+        search_moves = []
         mid20_key = canonical_key(env.state.board) if move_count >= MID_GAME_DISTINCTNESS_CHECKPOINT else None
         while not env.done and move_count < max_moves:
             net = candidate_net if env.current_player == candidate_seat else opponent_net
             action = _mcts_move(env, net, device, num_simulations)
             env = env.step(action)
+            search_moves.append(action)
             move_count += 1
             if mid20_key is None and move_count >= MID_GAME_DISTINCTNESS_CHECKPOINT:
                 mid20_key = canonical_key(env.state.board)
@@ -276,6 +396,8 @@ def _play_paired_2p_games(candidate_net: ColourWarsNet, opponent_net: ColourWars
             "reason": reason,
             "mid20_key": mid20_key,
             "final_key": canonical_key(env.state.board),
+            "search_moves": search_moves,
+            "trajectory_hash": _trajectory_hash(opening_actions, search_moves),
         })
     return games
 
@@ -350,6 +472,8 @@ def _play_paired_2p_games_batch_rust(candidate_net: ColourWarsNet, opponent_net:
             "reason": "decided" if rec.decided else "max_moves_reached (scored as draw)",
             "mid20_key": mid_key,
             "final_key": final_key,
+            "search_moves": list(getattr(rec, "search_moves", [])),
+            "trajectory_hash": _trajectory_hash(openings[rec.opening_index]["opening_actions"], getattr(rec, "search_moves", [])),
         }
     return per_opening
 
@@ -357,8 +481,13 @@ def _play_paired_2p_games_batch_rust(candidate_net: ColourWarsNet, opponent_net:
 def evaluate_vs_checkpoint_2p_paired(
     net: ColourWarsNet, checkpoint_path: str, device,
     num_openings: int = 100, num_simulations: int = 50,
-    opening_plies: int = 8, opening_temperature: float = 0.5, max_moves: int = 300,
-    eval_backend: str = "python", eval_batch_size: int = 64,
+    opening_plies: int = 8, opening_temperature: float = 0.5,
+    max_moves: int = HARD_MOVE_CAP_DEFAULT,
+    eval_backend: str = "python", eval_batch_size: int = 64, openings: list | None = None,
+    bootstrap_seed: int = 0, bootstrap_samples: int = DEFAULT_BOOTSTRAP_SAMPLES,
+    confidence: float = 0.95, max_cap_rate: float = DEFAULT_MAX_CAP_RATE,
+    practical_margin: float = 0.0, candidate_identity: dict | None = None,
+    opponent_identity: dict | None = None, raise_on_legacy_distinctness: bool = True,
 ) -> dict:
     """The promotion-gating metric: 2-player only (a 55% bar is only
     meaningful in a symmetric two-player match - a 3/4-player free-for-all's
@@ -419,10 +548,12 @@ def evaluate_vs_checkpoint_2p_paired(
     del opening_temperature  # unused - see docstring
 
     opponent = ColourWarsNet().to(device)
-    opponent.load_state_dict(torch.load(checkpoint_path, map_location=device))
+    opponent.load_state_dict(_load_model_state(checkpoint_path, device))
     opponent.eval()
 
-    openings = _generate_distinct_random_openings(num_openings, opening_plies)
+    openings = openings if openings is not None else _generate_distinct_random_openings(num_openings, opening_plies)
+    if len(openings) != num_openings:
+        raise ValueError(f"opening manifest has {len(openings)} openings, expected {num_openings}")
 
     if eval_backend == "rust":
         per_opening_games = _play_paired_2p_games_batch_rust(
@@ -481,7 +612,20 @@ def evaluate_vs_checkpoint_2p_paired(
         "games_reaching_mid20": games_reaching_mid20,
         "distinct_final": distinct_final,
         "openings": openings_breakdown,
+        "candidate_identity": candidate_identity,
+        "opponent_identity": opponent_identity,
+        "evaluation_semantics": EVALUATION_SEMANTICS_VERSION,
+        "game_termination_semantics": GAME_TERMINATION_SEMANTICS,
+        "evaluation_config": {"num_openings": num_openings, "num_simulations": num_simulations,
+                              "opening_plies": opening_plies, "max_moves": max_moves,
+                              "evaluation_semantics": EVALUATION_SEMANTICS_VERSION,
+                              "game_termination_semantics": GAME_TERMINATION_SEMANTICS,
+                              "eval_backend": eval_backend, "eval_batch_size": eval_batch_size},
     }
+    result["gate"] = analyse_paired_results(
+        openings_breakdown, confidence=confidence, bootstrap_samples=bootstrap_samples,
+        bootstrap_seed=bootstrap_seed, max_cap_rate=max_cap_rate, practical_margin=practical_margin,
+    )
 
     # Conservative on purpose - a healthy run (validated 2026-08-31 with
     # real uniform-random openings) held 89/90 (99%) distinct at move 20;
@@ -497,11 +641,17 @@ def evaluate_vs_checkpoint_2p_paired(
     failure_reason = _distinctness_failure_reason(
         distinct_at_mid20, games_reaching_mid20, distinct_final, attempted
     )
-    if failure_reason is not None:
+    if failure_reason is not None and raise_on_legacy_distinctness:
         raise EvalDistinctnessError(
             f"Eval sample has collapsed - {failure_reason}. Refusing to report a win rate "
             f"built on a collapsed sample.",
             result=result,
         )
+    if failure_reason is not None:
+        result["gate"]["diversity"]["legacy_d4_failure_reason"] = failure_reason
+        result["gate"]["diversity"]["status"] = "failed"
+        result["gate"]["health_status"] = "inconclusive"
+        result["gate"]["status"] = "inconclusive"
+        result["gate"]["promoted"] = False
 
     return result

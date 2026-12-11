@@ -34,6 +34,7 @@ import torch
 
 from colourwars.network import ColourWarsNet
 from colourwars.selfplay import TrainingExample, run_batched_selfplay_loop
+from colourwars.regime import HARD_MOVE_CAP_DEFAULT
 
 
 def _inference_server_main(
@@ -172,7 +173,7 @@ def run_parallel_selfplay(
     device_str: str = "cuda",
     player_counts=(2, 3, 4),
     temperature_moves: int = 10,
-    max_moves: int = 300,
+    max_moves: int = HARD_MOVE_CAP_DEFAULT,
     max_batch_size: int = 512,
     flush_timeout: float = 0.005,
     checkpoint_path: Optional[str] = None,

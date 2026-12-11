@@ -143,7 +143,7 @@ pub struct PyGameRecord {
 #[pyfunction]
 #[pyo3(signature = (
     forward_fn, num_games, num_simulations, batch_size, player_counts,
-    temperature_moves=10, max_moves=300, c_puct=1.5, dirichlet_alpha=0.3,
+    temperature_moves=10, max_moves=1200, c_puct=1.5, dirichlet_alpha=0.3,
     dirichlet_epsilon=0.25, seed=0
 ))]
 #[allow(clippy::too_many_arguments)]
@@ -264,7 +264,7 @@ pub struct PyEvalGameRecord {
 #[pyfunction]
 #[pyo3(signature = (
     candidate_forward_fn, opponent_forward_fn, opening_actions,
-    num_simulations, batch_size, mid_checkpoint_ply=20, max_moves=300, c_puct=1.5
+    num_simulations, batch_size, mid_checkpoint_ply=20, max_moves=1200, c_puct=1.5
 ))]
 #[allow(clippy::too_many_arguments)]
 fn run_batched_paired_eval_rust(
