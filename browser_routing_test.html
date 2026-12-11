@@ -80,6 +80,11 @@
          unchanged. Enabled/disabled state is kept current by renderNav(). -->
     <div class="nav-actions" id="nav-actions">
       <button id="share-btn" class="nav-action-btn" type="button" aria-label="Copy a link to this position" title="Share this position">Share</button>
+      <!-- Same position, different landing mode: Share gives a live,
+           continuable game (what every existing ?cwn= link already means and
+           keeps meaning), this one appends &mode=analysis so the recipient
+           opens it in Analysis instead. See shareCurrentPositionForAnalysis. -->
+      <button id="share-analysis-btn" class="nav-action-btn" type="button" aria-label="Copy a link that opens this position in analysis" title="Share this position for analysis">Share for analysis</button>
       <button id="export-game-btn" class="nav-action-btn" type="button" aria-label="Export this game">Export</button>
       <button id="import-game-btn" class="nav-action-btn" type="button" aria-label="Import a game">Import</button>
       <button id="theme-toggle-btn" class="nav-action-btn" type="button" aria-label="Open appearance settings">Theme</button>
@@ -461,6 +466,21 @@
         }
         return false;
       }
+      // Analysis mode has no screen of its own (it's a flag on top of the
+      // game screen - see ROUTE_FOR_SCREEN's comment in ui.js), so the only
+      // thing observable from the DOM is which nav item renders as active.
+      // That IS the user-visible signal, which makes it the right thing to
+      // assert against: isNavItemActive() reads inAnalysisMode directly.
+      function navItemIsActive(label) {
+        var buttons = document.querySelectorAll('#nav-list .nav-item');
+        for (var i = 0; i < buttons.length; i++) {
+          if (buttons[i].textContent.trim() === label) {
+            return buttons[i].classList.contains('active') &&
+                   buttons[i].getAttribute('aria-current') === 'page';
+          }
+        }
+        return null; // item not rendered at all - distinct from "rendered, not active"
+      }
 
       setTimeout(function () {
         try {
@@ -468,18 +488,90 @@
           var initialSearch = location.search;
 
           if (initialSearch.indexOf('cwn=') !== -1) {
+            // A4: &mode=analysis lands the SAME position in Analysis mode
+            // instead of as a live game. Every other value of mode - and no
+            // mode at all - must still produce the plain live game a bare
+            // ?cwn= link has always produced, which is why this is an
+            // equality against the expectation rather than a one-way check:
+            // the unknown-mode scenario fails here if it quietly opts into
+            // analysis, and the analysis scenario fails if it doesn't.
+            var analysisExpected = initialSearch.indexOf('mode=analysis') !== -1;
+            var analysisActive = navItemIsActive('Analysis');
             report({
               ok: errors.length === 0 && isVisible('game-screen') &&
                   !isVisible('setup-screen') && !isVisible('history-screen') &&
-                  location.hash === '#/game',
+                  location.hash === '#/game' && analysisActive === analysisExpected,
               errors: errors,
               scenario: 'cwn',
               initialHash: initialHash,
+              initialSearch: initialSearch,
               hashAfterLoad: location.hash,
               gameVisible: isVisible('game-screen'),
               setupVisible: isVisible('setup-screen'),
-              historyVisible: isVisible('history-screen')
+              historyVisible: isVisible('history-screen'),
+              analysisExpected: analysisExpected,
+              analysisActive: analysisActive
             });
+            return;
+          }
+
+          // The permanent regression test for A3's mid-game hashchange guard
+          // (2026-08-30). A3 fixed the bug and verified it with a real
+          // scripted browser check, but that check was a throwaway script -
+          // unlike every other guard behaviour here, nothing committed would
+          // have caught it regressing. This is that fixture.
+          //
+          // The bug: browser back/forward (or any bare hash write) moves
+          // location.hash BEFORE the hashchange listener can object, so
+          // declining the confirm has to actively push the hash back - and
+          // the push itself fires another hashchange, which must not
+          // re-prompt. Both halves are asserted: declining keeps the board
+          // AND restores #/game, and accepting afterwards still navigates,
+          // so a guard that simply blocked everything would pass the first
+          // half and fail here.
+          if (initialSearch.indexOf('scenario=midgame-guard') !== -1) {
+            var confirmCalls = 0;
+            window.confirm = function () { confirmCalls++; return false; };
+
+            document.getElementById('start-game-btn').click(); // default 2p human-vs-human
+            setTimeout(function () {
+              document.querySelector('.cell[data-row="3"][data-col="3"]').click(); // a real move, so there is genuinely something to lose
+              setTimeout(function () {
+                var mg = {};
+                mg.beforeNav = { gameVisible: isVisible('game-screen'), hash: location.hash };
+
+                location.hash = '#/games'; // simulates browser Back, which no click handler can intercept
+                setTimeout(function () {
+                  mg.afterDeclinedNav = {
+                    gameVisible: isVisible('game-screen'),
+                    historyVisible: isVisible('history-screen'),
+                    hash: location.hash,
+                    confirmCalls: confirmCalls
+                  };
+
+                  // Now accept, from the same state, via the same route.
+                  window.confirm = function () { confirmCalls++; return true; };
+                  location.hash = '#/games';
+                  setTimeout(function () {
+                    mg.afterAcceptedNav = {
+                      historyVisible: isVisible('history-screen'),
+                      gameVisible: isVisible('game-screen'),
+                      hash: location.hash,
+                      confirmCalls: confirmCalls
+                    };
+
+                    var guardOk = errors.length === 0 &&
+                      mg.beforeNav.gameVisible && mg.beforeNav.hash === '#/game' &&
+                      mg.afterDeclinedNav.gameVisible && !mg.afterDeclinedNav.historyVisible &&
+                      mg.afterDeclinedNav.hash === '#/game' && mg.afterDeclinedNav.confirmCalls === 1 &&
+                      mg.afterAcceptedNav.historyVisible && !mg.afterAcceptedNav.gameVisible &&
+                      mg.afterAcceptedNav.hash === '#/games' && mg.afterAcceptedNav.confirmCalls === 2;
+
+                    report({ ok: guardOk, errors: errors, scenario: 'midgame-guard', checks: mg });
+                  }, 80);
+                }, 80);
+              }, 80);
+            }, 80);
             return;
           }
 

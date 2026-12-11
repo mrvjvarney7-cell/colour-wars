@@ -7,10 +7,19 @@ bookmarked hash-only link lands directly on that screen, and - the one that
 actually matters - a ?cwn= link always wins over any hash also present in
 the URL.
 
-browser_routing_test.html is one fixture shared by four separate loads (see
-SCENARIOS below), each hitting a different URL shape; its driver script
-picks which scenario to run from location.search/location.hash at load
-time. All four must pass for this to report success.
+Also covers two things added later:
+
+- A4's `&mode=analysis`, including that an unrecognized mode value still
+  opens the plain live game a bare ?cwn= link has always opened.
+- The mid-game hashchange guard (A3), whose only verification until now was
+  a throwaway scratch script - declining the confirm has to keep the board
+  AND push location.hash back without re-prompting, and accepting has to
+  still navigate.
+
+browser_routing_test.html is one fixture shared by every load below (see
+SCENARIOS), each hitting a different URL shape; its driver script picks
+which scenario to run from location.search/location.hash at load time. All
+of them must pass for this to report success.
 
 Run with: python -m colourwars.tests.run_browser_routing_test
 """
@@ -39,6 +48,15 @@ SCENARIOS = [
     ("hash-legacy-engine", "#/engine"),
     ("cwn-no-hash", "?cwn=" + TEST_CWN),
     ("cwn-with-hash", "?cwn=" + TEST_CWN + "#/games"),
+    # A4. The unknown-mode scenario is the one protecting the existing
+    # format: every ?cwn= link already in someone's messages or bookmarks
+    # has to keep opening a live, continuable game, so anything that is not
+    # exactly mode=analysis must fall through to that - including a value
+    # this build has never heard of.
+    ("cwn-mode-analysis", "?cwn=" + TEST_CWN + "&mode=analysis"),
+    ("cwn-mode-unknown", "?cwn=" + TEST_CWN + "&mode=totally-unknown"),
+    ("cwn-mode-analysis-with-hash", "?cwn=" + TEST_CWN + "&mode=analysis#/games"),
+    ("midgame-guard", "?scenario=midgame-guard"),
 ]
 
 

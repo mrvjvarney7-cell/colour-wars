@@ -1,0 +1,580 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" id="theme-color-meta" content="#10141d">
+<meta name="description" content="Colour Wars is a competitive 7×7 chain-reaction strategy game for people and playable AI opponents.">
+<!-- GitHub Pages sends Cache-Control: max-age=600 on this file, and it has
+     no cache-buster of its own (unlike style.css/js, which carry ?v=N) -
+     browsers, especially mobile ones, can hold a stale copy well past a
+     manual refresh. This asks the browser itself not to cache the page. -->
+<meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
+<title>Colour Wars</title>
+<!-- ?v= is a cache buster: GitHub Pages serves these with Cache-Control: max-age=600,
+     and mobile browsers often keep serving a cached copy even after a manual
+     refresh. Bump the number whenever style.css or the js/ files change. -->
+<script id="theme-bootstrap">
+  (function () {
+    try {
+      var choice = localStorage.getItem('colourwars-theme') || 'system';
+      if (choice === 'dark') choice = 'night';
+      if (choice === 'light') choice = 'paper';
+      if (['system', 'classic', 'night', 'paper', 'neon', 'mono'].indexOf(choice) === -1) choice = 'system';
+      var resolved = choice === 'system'
+        ? (matchMedia('(prefers-color-scheme: light)').matches ? 'paper' : 'classic')
+        : choice;
+      document.documentElement.dataset.themeChoice = choice;
+      document.documentElement.dataset.theme = resolved;
+    } catch (e) { document.documentElement.dataset.theme = 'classic'; }
+  })();
+</script>
+<link rel="stylesheet" href="style.css?v=61">
+</head>
+<body>
+
+  <!-- Scrim: dims/blurs the app while the drawer is open on mobile, closes
+       the drawer on tap, and - critically - physically sits above the
+       board so a tap meant for the scrim can never register as a board
+       move underneath it. Always paired with the drawer's own overlay
+       treatment; see style.css for why backdrop-filter alone isn't enough. -->
+  <div class="nav-scrim hidden" id="nav-scrim"></div>
+  <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
+
+  <!-- The ONE nav surface - presented as a sliding mobile drawer or a
+       persistent desktop sidebar purely via CSS (see style.css's 860px
+       breakpoint); js/ui.js renders #nav-list once from a single NAV_ITEMS
+       array, so the two presentations can never list different items or a
+       different order from each other. role/aria-modal are added and
+       removed by JS only while actually acting as a mobile dialog. -->
+  <nav class="nav-panel" id="nav-panel" aria-label="Navigation" tabindex="-1">
+    <div class="nav-panel-header">
+      <a class="nav-logo-link" id="nav-logo-link" href="#/home" aria-label="Colour Wars home">
+        <svg class="app-logo" viewBox="0 0 32 32" width="24" height="24" aria-hidden="true" focusable="false">
+          <rect x="2" y="2" width="13" height="13" rx="3" fill="#2563eb"/>
+          <rect x="17" y="2" width="13" height="13" rx="3" fill="#16a34a"/>
+          <rect x="2" y="17" width="13" height="13" rx="3" fill="#f97316"/>
+          <rect x="17" y="17" width="13" height="13" rx="3" fill="#dc2626"/>
+          <circle cx="20.5" cy="20.5" r="1.6" fill="#fff"/>
+          <circle cx="26.5" cy="20.5" r="1.6" fill="#fff"/>
+          <circle cx="20.5" cy="26.5" r="1.6" fill="#fff"/>
+          <circle cx="26.5" cy="26.5" r="1.6" fill="#fff"/>
+        </svg>
+        <span class="nav-logo-title">Colour Wars</span>
+      </a>
+      <!-- Desktop-only (hidden on mobile via CSS) - collapses the sidebar
+           to a slim rail. State persisted in localStorage alongside the
+           theme preference (see js/ui.js). -->
+      <button class="sidebar-collapse-btn" id="sidebar-collapse-btn" type="button" aria-label="Collapse sidebar" aria-expanded="true">&laquo;</button>
+    </div>
+
+    <!-- Populated by renderNav() in js/ui.js - never hand-written here, so
+         there is exactly one place the item list/order can be defined. -->
+    <div class="nav-list" id="nav-list"></div>
+
+    <div class="nav-divider"></div>
+
+    <!-- In-game actions - the same real buttons/ids that already existed
+         (moved here from the old header/move-history-panel, not
+         recreated), so their existing click handlers keep working
+         unchanged. Enabled/disabled state is kept current by renderNav(). -->
+    <div class="nav-actions" id="nav-actions">
+      <button id="share-btn" class="nav-action-btn" type="button" aria-label="Copy a link to this position" title="Share this position">Share</button>
+      <!-- Same position, different landing mode: Share gives a live,
+           continuable game (what every existing ?cwn= link already means and
+           keeps meaning), this one appends &mode=analysis so the recipient
+           opens it in Analysis instead. See shareCurrentPositionForAnalysis. -->
+      <button id="share-analysis-btn" class="nav-action-btn" type="button" aria-label="Copy a link that opens this position in analysis" title="Share this position for analysis">Share for analysis</button>
+      <button id="export-game-btn" class="nav-action-btn" type="button" aria-label="Export this game">Export</button>
+      <button id="import-game-btn" class="nav-action-btn" type="button" aria-label="Import a game">Import</button>
+      <button id="theme-toggle-btn" class="nav-action-btn" type="button" aria-label="Open appearance settings">Theme</button>
+    </div>
+
+    <!-- Version label, not tied to the ?v= cache-buster number (that still
+         increments on every asset change; this only changes on an actual
+         versioned release). Also lets us confirm which build a device is
+         actually running, since mobile browsers cache aggressively. -->
+  </nav>
+
+  <div class="app-shell">
+    <!-- Mobile-only top bar (hidden at desktop widths, where the sidebar
+         above is always visible instead). Sticky, not fixed - see
+         style.css for why a fixed bar is the wrong choice on iOS Safari.
+         Deliberately does NOT include the turn indicator - that's game
+         state, not navigation, and stays inside the game screen itself. -->
+    <header class="topbar" id="topbar">
+      <button class="hamburger-btn" id="hamburger-btn" type="button" aria-label="Open menu" aria-expanded="false" aria-controls="nav-panel">
+        <span class="hamburger-line"></span>
+        <span class="hamburger-line"></span>
+        <span class="hamburger-line"></span>
+      </button>
+      <a class="topbar-logo-link" id="topbar-logo-link" href="#/home" aria-label="Colour Wars home">
+        <svg class="app-logo" viewBox="0 0 32 32" width="20" height="20" aria-hidden="true" focusable="false">
+          <rect x="2" y="2" width="13" height="13" rx="3" fill="#2563eb"/>
+          <rect x="17" y="2" width="13" height="13" rx="3" fill="#16a34a"/>
+          <rect x="2" y="17" width="13" height="13" rx="3" fill="#f97316"/>
+          <rect x="17" y="17" width="13" height="13" rx="3" fill="#dc2626"/>
+          <circle cx="20.5" cy="20.5" r="1.6" fill="#fff"/>
+          <circle cx="26.5" cy="20.5" r="1.6" fill="#fff"/>
+          <circle cx="20.5" cy="26.5" r="1.6" fill="#fff"/>
+          <circle cx="26.5" cy="26.5" r="1.6" fill="#fff"/>
+        </svg>
+        <span class="topbar-title">Colour Wars</span>
+      </a>
+    </header>
+
+    <div class="app-main" id="app-main">
+      <!-- Home - the logo's destination, and the actual default landing
+           page (see js/ui.js's bootstrap - Home starts unhidden, Setup
+           starts hidden, the reverse of before this screen existed). Every
+           field here is populated from data that already exists elsewhere
+           (in-memory game state, local history, the ladder helpers used by
+           Bots/setup) and hidden entirely when there's nothing to show. -->
+      <section id="home-screen" class="screen">
+        <div class="setup-card home-card">
+          <h1 class="title">Colour Wars</h1>
+          <p class="home-lede">Build pressure, trigger chain reactions, and take the board.</p>
+
+          <div class="notice hidden" id="home-notice" role="status"></div>
+
+          <div class="field hidden" id="home-continue-field">
+            <button id="home-continue-btn" class="primary-btn" type="button">Continue game</button>
+          </div>
+
+          <div class="field hidden" id="home-puzzle-field">
+            <div class="field-label">Daily puzzle</div>
+            <button id="home-puzzle-btn" class="secondary-btn" type="button">Play today's puzzle</button>
+          </div>
+
+          <div class="field hidden" id="home-ladder-field">
+            <div class="field-label">Bot ladder</div>
+            <div class="stats-panel" id="home-ladder-panel"></div>
+          </div>
+
+          <div class="field hidden" id="home-recent-field">
+            <div class="field-label">Recent results</div>
+            <div class="history-list" id="home-recent-list"></div>
+          </div>
+
+          <button id="home-play-btn" class="primary-btn" type="button">Play a new game</button>
+          <div class="home-actions">
+            <button id="home-bots-btn" class="secondary-btn" type="button">Choose an opponent</button>
+            <button id="home-rules-btn" class="secondary-btn" type="button">How to play</button>
+          </div>
+
+          <ol class="home-how" aria-label="How Colour Wars works">
+            <li><b>Place</b><span>Your opening move starts with three dots.</span></li>
+            <li><b>Explode</b><span>Reach four dots to burst into neighbouring cells.</span></li>
+            <li><b>Capture</b><span>Chain reactions convert territory. Last colour standing wins.</span></li>
+          </ol>
+        </div>
+      </section>
+
+      <!-- Setup screen (the "Play" nav item's destination) -->
+      <section id="setup-screen" class="screen hidden">
+        <div class="setup-card">
+          <h1 class="title">Colour Wars</h1>
+          <p class="subtitle">Pass-and-play chain reaction strategy</p>
+
+          <div class="field">
+            <div class="field-label">Players</div>
+            <div id="player-count-buttons" class="segmented"></div>
+          </div>
+
+          <div class="field">
+            <div class="field-label">Colours &amp; opponents</div>
+            <div id="player-list" class="player-list"></div>
+            <div class="notice hidden" id="model-load-error" role="alert"></div>
+            <label class="ai-insight-toggle hidden" id="ai-insight-toggle">
+              <input type="checkbox" id="ai-insight-toggle-input" checked>
+              Show opponent thinking and move hints
+            </label>
+          </div>
+
+          <div class="field">
+            <div class="field-label">Board hints</div>
+            <!-- Not gated behind any AI seat being in play - a neutral analysis
+                 engine (the default bundled network), same idea as a chess
+                 site's eval bar not caring which bot you're actually playing. -->
+            <label class="ai-insight-toggle" id="policy-heatmap-toggle">
+              <input type="checkbox" id="policy-heatmap-toggle-input">
+              Show suggested moves
+            </label>
+          </div>
+
+          <button id="start-game-btn" class="primary-btn">Start Game</button>
+        </div>
+      </section>
+
+      <!-- Rules (T9) - the 3-dot opening and fixed critical mass are both
+           non-standard compared to classic Chain Reaction, and undiscoverable
+           without this. -->
+      <section id="rules-screen" class="screen hidden">
+        <div class="setup-card rules-card">
+          <h1 class="title">How to Play</h1>
+
+          <div class="rules-section">
+            <h2>The board</h2>
+            <p>7&times;7 grid. Players take turns placing dots on cells. Colours &amp; opponents are chosen on the setup screen - any mix of human and AI seats.</p>
+          </div>
+
+          <div class="rules-section">
+            <h2>Opening move</h2>
+            <p>Your very <b>first</b> move of the game may target any empty cell (or one you already own) and places <b>3 dots</b> at once, instead of the usual one. This is what gets games moving quickly on a 7&times;7 board - without it, the opening phase would take far longer to reach any real contact between players.</p>
+          </div>
+
+          <div class="rules-section">
+            <h2>Later moves</h2>
+            <p>Every move after your opening must target a cell <b>you already own</b>, placing a single dot. You cannot place on an empty cell or an opponent's cell directly - the only way to gain new territory is by exploding into it.</p>
+          </div>
+
+          <div class="rules-section">
+            <h2>Critical mass &amp; explosions</h2>
+            <p>Every cell explodes once it reaches <b>4 dots</b> - corners, edges and interior cells alike, regardless of how many neighbours they actually have. An exploding cell loses all 4 dots and sends one dot to each orthogonally adjacent cell (up to 4: up/down/left/right), capturing that cell for the exploding player's colour. A corner cell only has 2 neighbours and an edge cell only 3 - dots that would go to a neighbour that doesn't exist are simply lost.</p>
+          </div>
+
+          <div class="rules-section">
+            <h2>Chain reactions</h2>
+            <p>If a cell gains a dot and that pushes it to 4 or more, it explodes too - on the very next wave, simultaneously with any other cell that also just reached critical mass. This can cascade through many cells in a single turn, flipping large sections of the board to one colour. The chain preview (hover a legal move on desktop, long-press on mobile) shows exactly which cells a candidate move would detonate before you commit to it.</p>
+          </div>
+
+          <div class="rules-section">
+            <h2>Elimination &amp; winning</h2>
+            <p>Once every player has made their opening move, any player reduced to zero cells is eliminated. The last player with any cells left wins. In a 3-4 player game, elimination can happen well before every other player has had many turns - a single well-placed chain can wipe someone out early.</p>
+          </div>
+
+          <button id="back-from-rules-btn" class="primary-btn" type="button">Back</button>
+        </div>
+      </section>
+
+      <!-- Local game history (T7) - past games stored in localStorage, nothing
+           leaves the device. -->
+      <section id="history-screen" class="screen hidden">
+        <div class="setup-card">
+          <h1 class="title">Game History</h1>
+          <div class="field">
+            <div class="field-label">Stats</div>
+            <div class="stats-panel" id="history-stats-panel"></div>
+          </div>
+          <div class="field">
+            <div class="field-label">Past games</div>
+            <div class="history-list" id="history-list"></div>
+          </div>
+          <button id="clear-history-btn" class="secondary-btn" type="button">Clear History</button>
+          <button id="back-from-history-btn" class="primary-btn" type="button">Back</button>
+        </div>
+      </section>
+
+      <!-- Bots - a read-only roster view of the same ladder data the setup
+           screen's per-seat version picker already computes (BOT_LADDER,
+           ladderVersionsAscending in js/ui.js) - opponents to browse, not a
+           <select> to fill in. Every entry is playable immediately, no
+           unlock gating. Choosing who to actually play still happens on
+           Play. -->
+      <section id="bots-screen" class="screen hidden">
+        <div class="setup-card">
+          <h1 class="title">Opponents</h1>
+          <p class="subtitle">Choose a challenge, then start a game</p>
+          <div class="field">
+            <div class="bot-roster" id="bot-roster"></div>
+          </div>
+          <button id="back-from-bots-btn" class="primary-btn" type="button">Back</button>
+        </div>
+      </section>
+
+      <!-- Product information. The element id is retained to avoid breaking
+           old cached links while the public route is now #/about. -->
+      <section id="engine-screen" class="screen hidden">
+        <div class="setup-card rules-card">
+          <h1 class="title">About Colour Wars</h1>
+          <p class="about-lede">A quick, tactical board game where one move can transform the whole position.</p>
+          <div class="rules-section">
+            <h2>Play your way</h2>
+            <p>Share one device with friends or turn any seat into a computer opponent. Games support two to four colours on the same 7×7 board.</p>
+          </div>
+          <div class="rules-section">
+            <h2>Strategy you can read</h2>
+            <p>Legal moves are marked on the board. Hover a move—or press and hold on touch screens—to preview cells that will explode.</p>
+          </div>
+          <div class="rules-section">
+            <h2>Private by default</h2>
+            <p>Your settings and game history stay in this browser. Shared position links contain only the board position needed to reopen the game.</p>
+          </div>
+          <button id="back-from-engine-btn" class="primary-btn" type="button">Back</button>
+        </div>
+      </section>
+
+      <!-- Settings - device-local preferences only (static site, no
+           account/backend to sync them to). -->
+      <section id="settings-screen" class="screen hidden">
+        <div class="setup-card">
+          <h1 class="title">Settings</h1>
+
+          <div class="field">
+            <div class="field-label">Appearance</div>
+            <p class="field-help">Choose a look for this device. Player colours stay consistent in every theme.</p>
+            <div id="settings-theme-buttons" class="theme-picker" role="radiogroup" aria-label="Colour theme"></div>
+          </div>
+
+          <div class="field">
+            <div class="field-label">AI think time</div>
+            <div id="settings-think-time-buttons" class="segmented"></div>
+          </div>
+
+          <div class="field">
+            <div class="field-label">Defaults for new games</div>
+            <label class="ai-insight-toggle" id="settings-ai-insight-default-row">
+              <input type="checkbox" id="settings-ai-insight-default-input">
+              Show opponent thinking and move hints by default
+            </label>
+            <label class="ai-insight-toggle" id="settings-policy-heatmap-default-row">
+              <input type="checkbox" id="settings-policy-heatmap-default-input">
+              Show suggested moves by default
+            </label>
+          </div>
+
+          <div class="field">
+            <div class="field-label">Data</div>
+            <button id="clear-local-data-btn" class="secondary-btn" type="button">Clear local data</button>
+            <p class="settings-data-note">Removes your theme, AI defaults and local game history from this device. This cannot be undone.</p>
+          </div>
+
+          <button id="back-from-settings-btn" class="primary-btn" type="button">Back</button>
+        </div>
+      </section>
+
+      <!-- Game screen -->
+      <section id="game-screen" class="screen hidden">
+        <div class="game-layout">
+          <div class="game-main">
+            <header class="turn-bar" id="turn-bar">
+              <div class="turn-indicator" id="turn-indicator">
+                <span class="turn-dot" id="turn-dot"></span>
+                <span id="turn-label">Player 1's turn</span>
+                <span id="ai-thinking" class="ai-thinking hidden">
+                  <span class="ai-thinking-dot"></span>
+                  <span class="ai-thinking-dot"></span>
+                  <span class="ai-thinking-dot"></span>
+                  AI is thinking&hellip;
+                </span>
+                <span id="ai-insight" class="ai-insight hidden"></span>
+                <!-- Daily puzzle (T10) feedback - "find the winning move" prompt
+                     and correct/incorrect result. Only shown in puzzle mode. -->
+                <span id="puzzle-feedback" class="ai-insight hidden"></span>
+              </div>
+              <span class="turn-help" id="turn-help"></span>
+            </header>
+
+            <div class="players-strip" id="players-strip"></div>
+            <div class="stats-panel" id="stats-panel"></div>
+
+            <section class="position-estimate hidden" id="eval-bar" aria-hidden="true" aria-live="polite">
+              <div class="position-estimate-heading">
+                <span class="position-estimate-kicker">Position estimate</span>
+                <strong id="eval-bar-label">Even</strong>
+              </div>
+              <div class="advantage-track" id="eval-bar-track">
+                <span class="advantage-centre" aria-hidden="true"></span>
+                <span class="advantage-marker" id="eval-bar-fill" aria-hidden="true"></span>
+              </div>
+              <div class="advantage-sides" aria-hidden="true">
+                <span id="eval-left-player">Player 1</span>
+                <span id="eval-right-player">Player 2</span>
+              </div>
+              <details class="estimate-help">
+                <summary>What does this mean?</summary>
+                <p>An approximate comparison from the built-in position evaluator. It is a model opinion, not a win probability or a guarantee.</p>
+              </details>
+            </section>
+
+            <div class="board-row">
+              <div class="board-wrap">
+              <div class="board" id="board" role="group" aria-label="Colour Wars board"></div>
+                <div class="fx-layer" id="fx-layer"></div>
+              </div>
+            </div>
+          </div>
+
+          <aside class="move-history-panel" id="move-history-panel">
+            <div class="move-history-header">
+              <span>Moves</span>
+            </div>
+            <div class="move-history-list" id="move-history-list"></div>
+          </aside>
+        </div>
+      </section>
+
+      <!-- Win overlay -->
+      <section id="win-screen" class="screen hidden overlay">
+        <div class="win-card">
+          <div class="win-dot" id="win-dot"></div>
+          <h2 id="win-title">Player 1 wins!</h2>
+          <button id="review-game-btn" class="secondary-btn" type="button">Review Game</button>
+          <button id="play-again-btn" class="primary-btn">New Game</button>
+        </div>
+      </section>
+    </div>
+  </div>
+
+  <script src="js/gameLogic.js?v=61"></script>
+  <script src="js/ai/encode.js?v=61"></script>
+  <script src="js/ai/network.js?v=61"></script>
+  <script src="js/ai/mcts.js?v=61"></script>
+  <script src="js/ai/weights.js?v=61"></script>
+  <script src="js/ui.js?v=61"></script>
+<script>
+    // Covers A5, the opening temperature for the browser AI: live play
+    // samples its move in proportion to MCTS visit counts for the first
+    // AI_OPENING_TEMPERATURE_PLIES plies instead of always taking the
+    // most-visited one, so two identical bots stop replaying a bit-identical
+    // game. Everything that must stay reproducible (Analysis mode, the eval
+    // bar, Game Review) keeps calling MCTS.bestAction and is unaffected.
+    //
+    // Three scenarios share this one fixture, keyed off the URL (see
+    // run_browser_ai_opening_temperature_test.py):
+    //   - no rng param: unit checks on MCTS.sampleActionByVisits itself,
+    //     including its exact cumulative-interval boundaries. No game.
+    //   - ?rng=low / ?rng=high: the real page, with Math.random pinned to
+    //     opposite ends of its range. MCTS itself is deterministic, so the
+    //     AI's first move can only differ between these two loads if live
+    //     play actually samples - the runner compares them.
+    (function () {
+      'use strict';
+      var errors = [];
+      window.onerror = function (msg, src, line, col, err) {
+        errors.push(String(msg) + ' @' + line + ':' + col);
+        return false;
+      };
+
+      function report(obj) { document.title = 'RESULT:' + JSON.stringify(obj); }
+      function fail(reason) { report({ ok: false, reason: reason, errors: errors }); }
+
+      // A visit-count-bearing stand-in for a searched root: sampleActionByVisits
+      // and bestAction read only childActions and children[a].visitCount, so a
+      // real search isn't needed to pin their selection arithmetic - and a real
+      // search would make the boundary cases unrepeatable.
+      function fakeRoot(pairs) {
+        var r = { childActions: [], children: {} };
+        for (var i = 0; i < pairs.length; i++) {
+          r.childActions.push(pairs[i][0]);
+          r.children[pairs[i][0]] = { visitCount: pairs[i][1] };
+        }
+        return r;
+      }
+
+      var rngCalls = 0;
+      function pinnedRng(value) {
+        return function () { rngCalls++; return value; };
+      }
+
+      function moveNotations() {
+        return Array.prototype.map.call(document.querySelectorAll('.move-cell:not(.empty)'), function (el) {
+          return el.textContent;
+        });
+      }
+
+      try {
+        if (typeof MCTS === 'undefined') return fail('MCTS did not load');
+        if (typeof MCTS.sampleActionByVisits !== 'function') return fail('MCTS.sampleActionByVisits is not exported');
+
+        var mode = location.search.indexOf('rng=low') !== -1 ? 'low'
+                 : location.search.indexOf('rng=high') !== -1 ? 'high'
+                 : 'unit';
+
+        if (mode === 'unit') {
+          var checks = {};
+
+          // 70/20/10 over three actions. The boundaries are the point: a
+          // cumulative-interval sampler is easy to write half-open on the
+          // wrong side, which silently biases every draw by one child.
+          var root = fakeRoot([[10, 70], [20, 20], [30, 10]]);
+          checks.intervals = {
+            atZero: MCTS.sampleActionByVisits(root, pinnedRng(0)),
+            justBelowFirstEdge: MCTS.sampleActionByVisits(root, pinnedRng(0.6999)),
+            atFirstEdge: MCTS.sampleActionByVisits(root, pinnedRng(0.70)),
+            justBelowSecondEdge: MCTS.sampleActionByVisits(root, pinnedRng(0.8999)),
+            atSecondEdge: MCTS.sampleActionByVisits(root, pinnedRng(0.90)),
+            nearOne: MCTS.sampleActionByVisits(root, pinnedRng(0.99999))
+          };
+          checks.intervalsOk =
+            checks.intervals.atZero === 10 &&
+            checks.intervals.justBelowFirstEdge === 10 &&
+            checks.intervals.atFirstEdge === 20 &&
+            checks.intervals.justBelowSecondEdge === 20 &&
+            checks.intervals.atSecondEdge === 30 &&
+            checks.intervals.nearOne === 30;
+
+          // One draw per call, not one per child - a sampler that re-rolls
+          // mid-walk is not sampling the distribution it claims to.
+          rngCalls = 0;
+          MCTS.sampleActionByVisits(root, pinnedRng(0.5));
+          checks.rngCallsPerDraw = rngCalls;
+
+          // Temperature 0 and temperature 1 must be defined over the SAME
+          // quantity: greedy is argmax of the visit counts this samples from.
+          var unordered = fakeRoot([[11, 20], [22, 70], [33, 10]]);
+          checks.greedyIsArgmaxOfSameCounts = MCTS.bestAction(unordered) === 22;
+
+          // A search that never visited a child must not produce a uniform
+          // draw over moves nothing looked at - it falls back to greedy.
+          var unvisited = fakeRoot([[5, 0], [6, 0]]);
+          checks.zeroVisitFallback = MCTS.sampleActionByVisits(unvisited, pinnedRng(0.9)) === MCTS.bestAction(unvisited);
+
+          // No legal moves at all: null, same as bestAction's contract, so
+          // maybePlayAiTurn's existing `action === null` check still fires.
+          checks.noMovesIsNull = MCTS.sampleActionByVisits(fakeRoot([]), pinnedRng(0.5)) === null;
+
+          report({
+            ok: errors.length === 0 && checks.intervalsOk && checks.rngCallsPerDraw === 1 &&
+                checks.greedyIsArgmaxOfSameCounts && checks.zeroVisitFallback && checks.noMovesIsNull,
+            errors: errors,
+            scenario: 'unit',
+            checks: checks
+          });
+          return;
+        }
+
+        // ---- live-play scenarios ----
+        // Pinned before the game starts, so it is already in force by the
+        // time the AI's turn runs. mcts.js's sampler is the only Math.random
+        // caller in the whole front end, so this cannot perturb anything else.
+        Math.random = pinnedRng(mode === 'low' ? 0 : 0.99999);
+
+        var rows = document.querySelectorAll('#player-list .player-row');
+        if (rows.length !== 2) return fail('expected 2 player rows by default, got ' + rows.length);
+        var seat1Toggle = rows[1].querySelector('.ai-toggle-btn');
+        if (!seat1Toggle) return fail('AI toggle button not found on player 2 row');
+        seat1Toggle.click(); // seat 1 -> AI, seat 0 stays human
+
+        document.getElementById('start-game-btn').click();
+        var centerCell = document.querySelector('.cell[data-row="3"][data-col="3"]');
+        if (!centerCell) return fail('center cell not found');
+        centerCell.click(); // human opens; this is ply 1, so the AI's reply is inside the temperature window
+
+        var polls = 0;
+        var poll = setInterval(function () {
+          polls++;
+          var notations = moveNotations();
+          var thinking = !document.getElementById('ai-thinking').classList.contains('hidden');
+          if (!thinking && notations.length >= 2) {
+            clearInterval(poll);
+            report({
+              ok: errors.length === 0,
+              errors: errors,
+              scenario: mode,
+              humanMove: notations[0],
+              aiMove: notations[1],
+              rngDraws: rngCalls
+            });
+          } else if (polls >= 400) { // 400 * 150ms = 60s ceiling
+            clearInterval(poll);
+            fail('timed out waiting for the AI move (notations=' + JSON.stringify(notations) + ')');
+          }
+        }, 150);
+      } catch (e) {
+        fail('exception in test driver: ' + e.message);
+      }
+    })();
+  </script>
+</body>
+</html>

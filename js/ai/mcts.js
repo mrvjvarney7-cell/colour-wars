@@ -3,8 +3,13 @@
 // this general-sum multi-player game: value backup is a per-absolute-
 // player-id vector, not a sign-flipped scalar. No Dirichlet root noise here
 // (that's a training-time exploration device only - see mcts.py's
-// add_root_noise) - this is inference/play, so it always picks the
-// strongest move it can find (temperature 0, i.e. most-visited child).
+// add_root_noise) - this is inference/play, so the search itself is always
+// the strongest one it can run. Move selection from a finished search comes
+// in two flavours, both defined over the same visit counts: bestAction()
+// (temperature 0, most-visited child) for everything that must be
+// reproducible, and sampleActionByVisits() (temperature 1) which live play
+// uses for its opening plies only, so two identical bots don't replay an
+// identical game - see those two functions.
 //
 // Lazily materializes child game states (via GameLogic.playMove) only the
 // first time a child is actually selected during descent, exactly like
@@ -198,6 +203,54 @@
     return bestA;
   }
 
+  // Opening variety for play (temperature 1): samples a child in proportion
+  // to its visit count, the same shape as selfplay.py's temperature_moves
+  // plies (`visit_count_policy(..., temperature=1.0)` then
+  // `np.random.choice`), where greedy play is argmax of that same
+  // distribution - i.e. exactly bestAction() above. So this is temperature 1
+  // and bestAction() is temperature 0 over one shared quantity, not two
+  // separately-derived notions of "the policy".
+  //
+  // Only ever for live play against a human (see maybePlayAiTurn in ui.js);
+  // Analysis mode, the eval bar and Game Review must stay reproducible and
+  // keep calling bestAction(). Deliberately NOT a `temperature` parameter on
+  // bestAction(): a caller that wants determinism should be unable to lose
+  // it by passing a wrong number, so the reproducible path has no way to
+  // express randomness at all.
+  //
+  // `rng` is injectable (defaults to Math.random) so a test can pin the
+  // draw; it is called at most once per invocation.
+  function sampleActionByVisits(rootNode, rng) {
+    rng = rng || Math.random;
+    var totalVisits = 0;
+    var i, a;
+    for (i = 0; i < rootNode.childActions.length; i++) {
+      totalVisits += rootNode.children[rootNode.childActions[i]].visitCount;
+    }
+    // No child was ever visited (a search cut short, or a root with no legal
+    // moves at all): fall back to the greedy path rather than inventing a
+    // uniform draw over moves the search never looked at. bestAction()
+    // returns null for the genuinely-no-moves case, which callers already
+    // handle.
+    if (totalVisits === 0) return bestAction(rootNode);
+
+    var target = rng() * totalVisits;
+    var cumulative = 0;
+    for (i = 0; i < rootNode.childActions.length; i++) {
+      a = rootNode.childActions[i];
+      cumulative += rootNode.children[a].visitCount;
+      if (target < cumulative) return a;
+    }
+    // Only reachable through floating-point summation error (target landing
+    // a hair past the final cumulative total). The last child with any
+    // visits is the correct answer there, not null.
+    for (i = rootNode.childActions.length - 1; i >= 0; i--) {
+      a = rootNode.childActions[i];
+      if (rootNode.children[a].visitCount > 0) return a;
+    }
+    return bestAction(rootNode);
+  }
+
   // Summarizes a completed search for display: the mover's own estimated win
   // probability (their backed-up root Q-value, which reflects the whole
   // search, not just the raw network's single-glance output, remapped from
@@ -271,6 +324,7 @@
     expandLeafWithOutput: expandLeafWithOutput,
     runMcts: runMcts,
     bestAction: bestAction,
+    sampleActionByVisits: sampleActionByVisits,
     rootInsight: rootInsight,
     maskedPolicy: maskedPolicy
   };

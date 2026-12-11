@@ -80,6 +80,11 @@
          unchanged. Enabled/disabled state is kept current by renderNav(). -->
     <div class="nav-actions" id="nav-actions">
       <button id="share-btn" class="nav-action-btn" type="button" aria-label="Copy a link to this position" title="Share this position">Share</button>
+      <!-- Same position, different landing mode: Share gives a live,
+           continuable game (what every existing ?cwn= link already means and
+           keeps meaning), this one appends &mode=analysis so the recipient
+           opens it in Analysis instead. See shareCurrentPositionForAnalysis. -->
+      <button id="share-analysis-btn" class="nav-action-btn" type="button" aria-label="Copy a link that opens this position in analysis" title="Share this position for analysis">Share for analysis</button>
       <button id="export-game-btn" class="nav-action-btn" type="button" aria-label="Export this game">Export</button>
       <button id="import-game-btn" class="nav-action-btn" type="button" aria-label="Import a game">Import</button>
       <button id="theme-toggle-btn" class="nav-action-btn" type="button" aria-label="Open appearance settings">Theme</button>
@@ -533,14 +538,34 @@
             }
           }
 
+          // A4: "Share for analysis" is the same position with
+          // &mode=analysis appended - asserted as an exact equality against
+          // the plain Share link rather than a substring check, because the
+          // thing that would actually break is the two buttons encoding the
+          // same board differently.
           lastPromptOutput = null;
-          document.getElementById('export-game-btn').click();
-          // Same async fallback timing as share (see above) - give the
-          // clipboard rejection's .catch() a tick to actually call prompt().
-          afterTick(function () { afterExportClick(boardBefore, shareCheck); });
+          document.getElementById('share-analysis-btn').click();
+          afterTick(function () {
+            var analysisUrl = lastPromptOutput;
+            var analysisShareCheck = { ok: true, url: analysisUrl };
+            if (!analysisUrl) {
+              analysisShareCheck = { ok: false, reason: 'Share for analysis produced no prompt output' };
+            } else if (shareUrl && analysisUrl !== shareUrl + '&mode=analysis') {
+              analysisShareCheck = {
+                ok: false,
+                reason: 'expected ' + shareUrl + '&mode=analysis, got ' + analysisUrl
+              };
+            }
+
+            lastPromptOutput = null;
+            document.getElementById('export-game-btn').click();
+            // Same async fallback timing as share (see above) - give the
+            // clipboard rejection's .catch() a tick to actually call prompt().
+            afterTick(function () { afterExportClick(boardBefore, shareCheck, analysisShareCheck); });
+          });
         }
 
-        function afterExportClick(boardBefore, shareCheck) {
+        function afterExportClick(boardBefore, shareCheck, analysisShareCheck) {
           var exportCheck = { ok: true };
           var exportText = lastPromptOutput;
           var payload = null;
@@ -583,9 +608,11 @@
                 }
 
                 report({
-                  ok: errors.length === 0 && shareCheck.ok && exportCheck.ok && importCheck.ok,
+                  ok: errors.length === 0 && shareCheck.ok && analysisShareCheck.ok &&
+                      exportCheck.ok && importCheck.ok,
                   errors: errors,
                   shareCheck: shareCheck,
+                  analysisShareCheck: analysisShareCheck,
                   exportCheck: exportCheck,
                   importCheck: importCheck
                 });

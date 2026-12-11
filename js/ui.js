@@ -88,6 +88,16 @@
   var THINKING_YIELD_MS = 50; // lets the "AI is thinking" indicator paint before the blocking search runs
   var AI_INSIGHT_DISPLAY_MS = 900; // readable without making every AI turn feel artificially paused
   var AI_INSIGHT_TOP_N = 3; // how many candidate moves get a badge on the board
+  // Plies (total, not per seat) at the start of a live game for which an AI
+  // seat samples its move in proportion to visit counts instead of taking
+  // the most-visited one - matching selfplay.py's temperature_moves=10, the
+  // same quantity for the same reason. Without it, MCTS play is fully
+  // deterministic, so two identical bots replay a bit-identical game every
+  // single time and a human who loses a game can replay the AI's whole side
+  // of it move for move. The cost is real and accepted: inside these plies
+  // the AI can draw a move the search only glanced at, so it plays slightly
+  // below its own strength during the opening. Set to 0 to disable.
+  var AI_OPENING_TEMPERATURE_PLIES = 10;
   var aiThinkingEl = document.getElementById('ai-thinking');
   var aiInsightEl = document.getElementById('ai-insight');
 
@@ -335,6 +345,7 @@
     // state (see shareCurrentPosition/exportCurrentGame), so this is a
     // usability nicety, not a correctness requirement.
     if (shareBtn) shareBtn.disabled = !state;
+    if (shareAnalysisBtn) shareAnalysisBtn.disabled = !state;
     if (exportGameBtn) exportGameBtn.disabled = !state || !gameStartCwn;
   }
 
@@ -508,6 +519,7 @@
   var fxLayerEl = document.getElementById('fx-layer');
   var boardWrapEl = document.querySelector('.board-wrap');
   var shareBtn = document.getElementById('share-btn');
+  var shareAnalysisBtn = document.getElementById('share-analysis-btn');
   var exportGameBtn = document.getElementById('export-game-btn');
   var importGameBtn = document.getElementById('import-game-btn');
   var toastEl = document.getElementById('toast');
@@ -738,8 +750,31 @@
   // play against still happens on Play. Every entry is playable immediately
   // (no unlock gating - see the Bot ladder comment above); each card just
   // shows your own win/loss record against that iteration, if any.
+  // B1: the per-screen render functions whose missing-element guard means
+  // "this whole screen silently renders nothing", as opposed to the ~15
+  // smaller per-button guards elsewhere in this file where a missing element
+  // costs one control. Those stay quiet deliberately - a warning per
+  // optional button would be noise, and a stale fixture missing one button
+  // is not the failure worth catching. These three are: an empty Bots or
+  // Settings screen looks like a loading bug, and the reason (a fixture or
+  // cached index.html from before the element existed - see
+  // regen_browser_fixtures.py) is invisible without being told.
+  //
+  // Scoped as four functions when agreed (2026-08-30); there are three.
+  // The fourth, renderEngineScreen, does not exist and never did - the
+  // About screen is static markup with no render step at all (see the
+  // hashchange listener's `/* About is static. */`), so there is no guard
+  // there to warn from.
+  function warnMissingScreenElement(renderFunctionName, elementId) {
+    console.warn('[Colour Wars] ' + renderFunctionName + '(): #' + elementId +
+      ' is missing, so this screen will render empty. This usually means the page ' +
+      'is a stale copy of index.html from before that element existed - regenerate ' +
+      'browser test fixtures with python -m colourwars.tests.regen_browser_fixtures, ' +
+      'or hard-reload a cached page.');
+  }
+
   function renderBotsScreen() {
-    if (!botRosterEl) return;
+    if (!botRosterEl) { warnMissingScreenElement('renderBotsScreen', 'bot-roster'); return; }
     botRosterEl.innerHTML = '';
     if (availableVersions.length === 0 && !versionsLoadFailed) {
       var loading = document.createElement('div');
@@ -1912,13 +1947,32 @@
   // same commitMove() path a human click uses. Recurses via commitMove's own
   // post-move check, so a run of consecutive AI seats (3p/4p games) plays
   // itself out automatically until it's the human's turn again.
+  // Whether THIS move should be sampled rather than taken greedily (A5).
+  // Three things have to be true, and the last two are the point: only live
+  // play gets randomness. Analysis mode and puzzles must stay reproducible -
+  // an analysed position has to give the same answer twice to be worth
+  // analysing, and a puzzle's recorded solution is only a solution if the
+  // position plays out the way it was mined. Neither currently has AI seats
+  // at all (both load through decodeCwn, which makes every seat human), so
+  // today these two checks can't fire; they're here so that changing that
+  // later can't silently make those modes non-deterministic. The eval bar
+  // and Game Review don't come through here at all - they call
+  // MCTS.bestAction/runMcts directly (see renderAnalysis/runGameReview).
+  //
+  // Reads inPuzzleMode/inAnalysisMode, both `var`-declared further down this
+  // same IIFE: hoisted, and assigned during load, which always completes
+  // before any AI turn can be scheduled.
+  function useOpeningTemperature() {
+    return moveList.length < AI_OPENING_TEMPERATURE_PLIES && !inAnalysisMode && !inPuzzleMode;
+  }
+
   function maybePlayAiTurn(epoch) {
     if (!isAiTurn() || state.gameOver) return;
     if (showAiInsight()) aiThinkingEl.classList.remove('hidden');
     setTimeout(function () {
       if (epoch !== gameEpoch) return; // game was reset while we were waiting to start
       var root = MCTS.runMcts(state, state.players[state.currentPlayerIndex].aiWeights, AI_SIMULATIONS);
-      var action = MCTS.bestAction(root);
+      var action = useOpeningTemperature() ? MCTS.sampleActionByVisits(root) : MCTS.bestAction(root);
       aiThinkingEl.classList.add('hidden');
       if (epoch !== gameEpoch || action === null) return;
 
@@ -2303,7 +2357,7 @@
   var backFromSettingsBtn = document.getElementById('back-from-settings-btn');
 
   function renderSettingsThemeButtons() {
-    if (!settingsThemeButtonsEl) return;
+    if (!settingsThemeButtonsEl) { warnMissingScreenElement('renderSettingsThemeButtons', 'settings-theme-buttons'); return; }
     settingsThemeButtonsEl.innerHTML = '';
     var current = document.documentElement.getAttribute('data-theme-choice') || 'system';
     THEME_OPTIONS.forEach(function (opt, index) {
@@ -2343,7 +2397,7 @@
   }
 
   function renderSettingsThinkTimeButtons() {
-    if (!settingsThinkTimeButtonsEl) return;
+    if (!settingsThinkTimeButtonsEl) { warnMissingScreenElement('renderSettingsThinkTimeButtons', 'settings-think-time-buttons'); return; }
     settingsThinkTimeButtonsEl.innerHTML = '';
     var current = getStoredThinkTimePreset();
     THINK_TIME_PRESETS.forEach(function (preset) {
@@ -2521,24 +2575,19 @@
     }
   }
 
-  function openAnalysis() {
-    // Asked before the prompt, not after - no point making someone paste a
-    // whole position only to then ask if they want to lose their current
-    // game. Checked here rather than left to showScreen('game')'s own
-    // guard for the same reason as openPuzzle(): this replaces `state`
-    // itself before it would ever reach that call.
-    if (!confirmLeaveGameIfNeeded()) return false;
-    var input = window.prompt('Paste a Colour Wars position (CWN string or share link) to analyse:');
-    if (!input) return false;
-    var cwn = extractCwnFromInput(input);
-    if (!cwn) { window.alert('Could not find a position in that text.'); return false; }
-    var decoded;
-    try {
-      decoded = GL.decodeCwn(cwn);
-    } catch (e) {
-      window.alert('Could not load that position: ' + e.message);
-      return false;
-    }
+  // Puts an ALREADY-DECODED position on screen in Analysis mode. Split out
+  // of openAnalysis() for A4: a `?cwn=...&mode=analysis` link has to reach
+  // this same state without the prompt, and must reach it through the same
+  // code rather than a second hand-rolled copy of these assignments - the
+  // whole point of the link is that it lands in the same Analysis mode the
+  // menu action produces.
+  //
+  // Does NOT ask confirmLeaveGameIfNeeded() - both callers have to ask
+  // earlier than this (before they decode, see openAnalysis) or not at all
+  // (the bootstrap, where `state` is still undefined and there is nothing
+  // to lose), so asking here would either double-prompt or be too late.
+  // Same reason loadGameFromReplay()'s check lives at its own top.
+  function loadPositionForAnalysis(cwn, decoded) {
     resetAnimationState();
     inAnalysisMode = true;
     state = decoded;
@@ -2554,6 +2603,30 @@
     renderPlayersStrip();
     renderHistoryFrame();
     return showScreen('game', true);
+  }
+
+  function openAnalysis() {
+    // Asked before the prompt, not after - no point making someone paste a
+    // whole position only to then ask if they want to lose their current
+    // game. Checked here rather than left to showScreen('game')'s own
+    // guard for the same reason as openPuzzle(): this replaces `state`
+    // itself before it would ever reach that call.
+    if (!confirmLeaveGameIfNeeded()) return false;
+    var input = window.prompt('Paste a Colour Wars position (CWN string or share link) to analyse:');
+    if (!input) return false;
+    // extractCwnFromInput() already stops at the first '&', so pasting a
+    // "Share for analysis" link (?cwn=...&mode=analysis) into this prompt
+    // works and does not smuggle the mode param into the CWN string.
+    var cwn = extractCwnFromInput(input);
+    if (!cwn) { window.alert('Could not find a position in that text.'); return false; }
+    var decoded;
+    try {
+      decoded = GL.decodeCwn(cwn);
+    } catch (e) {
+      window.alert('Could not load that position: ' + e.message);
+      return false;
+    }
+    return loadPositionForAnalysis(cwn, decoded);
   }
 
   // ---------- Share / export / import (T6: CWN) ----------
@@ -2575,11 +2648,33 @@
     }
   }
 
-  function shareCurrentPosition() {
-    if (!state) return;
+  // The one place a share link's shape is defined, so the two actions below
+  // cannot drift into producing differently-encoded links for the same
+  // position. `mode` is omitted entirely for a plain share rather than
+  // written as some default value: a bare ?cwn= link is the format that is
+  // already out in the world in people's messages and bookmarks, and it has
+  // to keep meaning exactly what it means today.
+  function shareLinkForCurrentPosition(mode) {
     var cwn = GL.encodeCwn(state);
     var url = location.origin + location.pathname + '?cwn=' + encodeURIComponent(cwn);
-    copyToClipboardOrPrompt(url, 'Link to this position (copied to your clipboard if supported):');
+    return mode ? url + '&mode=' + encodeURIComponent(mode) : url;
+  }
+
+  function shareCurrentPosition() {
+    if (!state) return;
+    copyToClipboardOrPrompt(shareLinkForCurrentPosition(null),
+      'Link to this position (copied to your clipboard if supported):');
+  }
+
+  // A4: the same position, landing in Analysis mode instead of as a live
+  // game. Worth its own action rather than a note telling people to paste
+  // the plain link into the Analysis prompt, because the recipient is the
+  // one who has to do that, and they are exactly the person who does not
+  // yet know which mode the sender meant.
+  function shareCurrentPositionForAnalysis() {
+    if (!state) return;
+    copyToClipboardOrPrompt(shareLinkForCurrentPosition('analysis'),
+      'Link to analyse this position (copied to your clipboard if supported):');
   }
 
   function exportCurrentGame() {
@@ -2694,6 +2789,7 @@
   // a stale cached copy of index.html from before these buttons existed
   // must not crash the rest of setup.
   if (shareBtn) shareBtn.addEventListener('click', shareCurrentPosition);
+  if (shareAnalysisBtn) shareAnalysisBtn.addEventListener('click', shareCurrentPositionForAnalysis);
   if (exportGameBtn) exportGameBtn.addEventListener('click', exportCurrentGame);
   if (importGameBtn) importGameBtn.addEventListener('click', importGame);
   if (backFromHistoryBtn) backFromHistoryBtn.addEventListener('click', closeHistory);
@@ -2825,16 +2921,30 @@
   // Falls back to normal setup (and hash-based routing, below) on any
   // decode failure - a malformed/tampered link should never leave the page
   // stuck instead of just landing somewhere real.
-  var cwnParam = new URLSearchParams(location.search).get('cwn');
+  // A4: &mode=analysis opens the same ?cwn= position in Analysis mode
+  // instead of as a live, continuable game. Only the exact value 'analysis'
+  // does anything - any other mode (a typo, a future value this build
+  // doesn't know, a tampered link) falls through to the live-game load,
+  // because that is what a ?cwn= link has always meant and an unrecognized
+  // extra param is not a reason to refuse to show someone a board.
+  var searchParams = new URLSearchParams(location.search);
+  var cwnParam = searchParams.get('cwn');
+  var analysisRequested = searchParams.get('mode') === 'analysis';
   var loadedFromCwn = false;
   if (cwnParam) {
     try {
       var sharedState = GL.decodeCwn(cwnParam);
-      // loadGameFromReplay() itself hides setup-screen/shows game-screen -
+      // Both paths hide setup-screen/show game-screen themselves -
       // renderPlayerCountButtons()/renderPlayerList() below still run
       // regardless, so setup is ready and waiting for whenever "New Game" is
-      // clicked later, same as any other game.
-      loadGameFromReplay({ state: sharedState, boardHistory: [sharedState.board], moveList: [], startCwn: cwnParam });
+      // clicked later, same as any other game. Neither needs to ask about
+      // losing a game in progress: `state` is still undefined this early in
+      // a fresh page load, so there is nothing in progress to lose.
+      if (analysisRequested) {
+        loadPositionForAnalysis(cwnParam, sharedState);
+      } else {
+        loadGameFromReplay({ state: sharedState, boardHistory: [sharedState.board], moveList: [], startCwn: cwnParam });
+      }
       loadedFromCwn = true;
     } catch (e) {
       console.error('Invalid ?cwn= link, falling back to normal setup.', e);

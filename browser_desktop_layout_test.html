@@ -80,6 +80,11 @@
          unchanged. Enabled/disabled state is kept current by renderNav(). -->
     <div class="nav-actions" id="nav-actions">
       <button id="share-btn" class="nav-action-btn" type="button" aria-label="Copy a link to this position" title="Share this position">Share</button>
+      <!-- Same position, different landing mode: Share gives a live,
+           continuable game (what every existing ?cwn= link already means and
+           keeps meaning), this one appends &mode=analysis so the recipient
+           opens it in Analysis instead. See shareCurrentPositionForAnalysis. -->
+      <button id="share-analysis-btn" class="nav-action-btn" type="button" aria-label="Copy a link that opens this position in analysis" title="Share this position for analysis">Share for analysis</button>
       <button id="export-game-btn" class="nav-action-btn" type="button" aria-label="Export this game">Export</button>
       <button id="import-game-btn" class="nav-action-btn" type="button" aria-label="Import a game">Import</button>
       <button id="theme-toggle-btn" class="nav-action-btn" type="button" aria-label="Open appearance settings">Theme</button>

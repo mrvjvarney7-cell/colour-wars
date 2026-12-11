@@ -32,6 +32,7 @@ INDEX_HTML_PATH = os.path.join(REPO_ROOT, "index.html")
 
 FIXTURES = [
     "browser_ai_e2e_test.html",
+    "browser_ai_opening_temperature_test.html",
     "browser_ai_insight_toggle_test.html",
     "browser_ai_seat0_test.html",
     "browser_ai_version_select_test.html",

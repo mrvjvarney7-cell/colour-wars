@@ -4,6 +4,12 @@ colourwars-game-v1 JSON matching the real move-history panel, and Import
 replays that export into a fresh game reaching the identical board/move
 history again.
 
+Also covers A4's "Share for analysis" button, which must produce exactly
+the plain Share link plus &mode=analysis - the same position, the same
+encoding, one extra param. The receiving end of that link (opening in
+Analysis mode, and an unknown mode value still opening a live game) is
+covered by run_browser_routing_test.py.
+
 Run with: python -m colourwars.tests.run_browser_cwn_share_test
 """
 
