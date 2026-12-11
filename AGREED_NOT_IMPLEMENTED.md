@@ -16,34 +16,36 @@ Last reconciled against the tree 2026-12-11.
 
 ## Training pipeline
 
-- **Rust paired-eval backend (`--eval-backend rust`): verification debt.**
-  Built and committed 2026-08-31 (6 commits: `game.rs` flat_owners/
-  flat_counts extraction, `rust/src/paired_eval.rs` driver + 8 unit tests,
-  `pybindings.rs`'s `run_batched_paired_eval_rust`, `evaluate.py`'s
-  `board_from_flat`/`_play_paired_2p_games_batch_rust`/`eval_backend` param,
-  `train.py`'s `--eval-backend`/`--eval-batch-size` flags, and
-  `tests/compare_rust_eval.py` for parity verification). Motivated by
-  iteration 41's real gate taking ~5 hours on a step that was never
-  Rust-accelerated.
+- **Rust paired-eval backend (`--eval-backend rust`).** Built 2026-08-31.
+  The verification debt recorded here is **settled as of 2026-12-11**: the
+  debt was that every official cap-1200 evaluation ran `eval_backend:
+  "rust"` while `compare_rust_eval.py`, written specifically to justify
+  trusting it, had never been run. It has now been run for real, on the
+  actual G3-vs-G1 pair under production settings, and the full write-up is
+  `RUST_EVAL_PARITY.md`. Headline: every hard requirement passed on both
+  backends, Rust was bit-identical across two runs with identical inputs,
+  one game of twenty diverged (the floating-point tie-break cascade the
+  script predicts, not a bug), and `decided`-vs-capped agreement was 20/20,
+  which is where a systematic strength or looping difference would have
+  shown.
 
-  **Status reconciled 2026-12-11, and the picture is not the one this entry
-  used to describe.** The original blocker is gone: the blocker was running
-  `maturin develop` against a live long-running training process, and no
-  training process has been live since September. But `compare_rust_eval.py`
-  **still has not been run for real** - there is no output artifact for it
-  anywhere in the tree. Meanwhile all five official cap-1200 evaluations
-  (`eval_backend: "rust"` in every `result.json`) were produced by the
-  unverified backend, including both G3 `do_not_promote` decisions.
+  The decision-relevant conclusion: applying the observed 5% divergence rate
+  adversarially to a 200-game evaluation shifts the paired mean by at most
+  0.05, which leaves both G3 bootstrap CI lower bounds (0.3925 and 0.3700)
+  far below the 0.50 the gate requires. **Both `do_not_promote` decisions are
+  robust to which backend produced them**, so the G-series negatives are
+  facts about the models - which is what the G4 item below was waiting on.
 
-  So the live gap inverted: `--eval-backend` still *defaults* to `python`
-  (`train.py:373`), but the results the project is actually reasoning from
-  came from `rust`. What exists as evidence is `evaluator_parity.py` /
-  `test_evaluator_strict_parity.py`, which proves strict Python/Rust parity
-  of the **MCTS evaluator** under fixed network outputs - real, committed,
-  green, but not the same claim as end-to-end parity of the paired-eval
-  driver. Running `compare_rust_eval.py` is now cheap and unblocked, and it
-  is a precondition for trusting the G2/G3 negative results as results about
-  the models rather than possibly about the backend.
+  Two things deliberately left open rather than quietly closed. First, the
+  **default is still `python`** (`train.py:373`); flipping it is a decision,
+  and `RUST_EVAL_PARITY.md` is the evidence for making it, not the making of
+  it. Second, that evidence is 20 games, not the 200 openings the script's
+  docstring describes - enough to constrain a defect to a small effect,
+  short of what the docstring asks for, and recorded that way on purpose.
+  Also worth knowing before anyone sizes a future run: the port's real
+  speedup only appears at scale (1.5x on 4 games, 4.5x on 20, with Rust's
+  per-game cost still falling at 40), because Rust batches concurrent games
+  into each forward pass and a small run leaves the batch budget idle.
 
 - ~~**`--eval-max-moves` raise.**~~ **DONE (2026-09-09)**, by the
   cap-1200 boundary rather than by a bare default bump. Held deliberately at
@@ -146,9 +148,10 @@ Last reconciled against the tree 2026-12-11.
   That is a training-signal shape, not a search shape. **Explicitly not
   agreed to build**: a G4 attempt should be designed around that hypothesis
   with a pre-registered question, the way the cap study was, and should not
-  be another run under the G3 recipe. Blocked behind the
-  `compare_rust_eval.py` run above, which decides whether these negative
-  numbers are about the models at all.
+  be another run under the G3 recipe. **No longer blocked**: the
+  `compare_rust_eval.py` run above (2026-12-11) established that these
+  negative numbers are about the models, not the backend, so the premise
+  this question rests on is now evidence rather than assumption.
 
 ## Front end
 
