@@ -208,10 +208,57 @@ class ReplayDataset(Dataset):
         )
 
 
-def train_epoch(net: ColourWarsNet, loader: DataLoader, optimizer, device) -> dict:
+VALUE_LOSS_MASK_CHOICES = ("none", "live")
+
+
+def live_value_mask(states: torch.Tensor) -> torch.Tensor:
+    """Per-example 0/1 mask over the MAX_PLAYERS value slots, marking the ones
+    a target actually carries.
+
+    `selfplay.py`'s `_records_to_examples` allocates every value target as
+    `np.zeros(MAX_PLAYERS)` and then writes only `range(n)`, so in an n-player
+    game slots `n..MAX_PLAYERS-1` are identically zero - not "unknown", not
+    "drawn", just absent. `n` is recoverable from the example itself:
+    `env.encode_state` broadcasts a one-hot of num_players across planes
+    `MAX_PLAYERS+2 ..`, which is also how `g3_official.py:nplayers()` reads it.
+    Deriving the mask here rather than storing it means this works unchanged
+    on every replay segment already on disk.
+    """
+    onehot = states[:, MAX_PLAYERS + 2:MAX_PLAYERS + 5, 0, 0]
+    n = onehot.argmax(dim=1) + 2
+    slots = torch.arange(MAX_PLAYERS, device=states.device).unsqueeze(0)
+    return (slots < n.unsqueeze(1)).to(states.dtype)
+
+
+def train_epoch(net: ColourWarsNet, loader: DataLoader, optimizer, device,
+                value_loss_mask: str = "none", value_loss_scale: float = 1.0) -> dict:
+    """One pass over `loader`.
+
+    `value_loss_mask` selects what the value term is averaged over:
+
+    - "none" (default, unchanged): `F.mse_loss` over all `MAX_PLAYERS` slots.
+      In a pure-2p run that means half the value objective is "predict zero
+      for two slots that are always zero", at equal weight to the only half
+      carrying signal. Kept as the default because it is what every result in
+      this project's history was produced under.
+    - "live": averaged over the live slots only. For pure 2p this both removes
+      the constant-zero objective and doubles the weight on real value signal.
+
+    `value_loss_scale` multiplies the value term, so those two effects can be
+    separated: mask="live" with scale=0.5 removes the dead-slot objective
+    while leaving per-live-slot weight exactly where "none" had it. See
+    G4_PREREGISTRATION.md, where that is arm A2.
+
+    The default path is deliberately left calling `F.mse_loss` and adding the
+    value term unscaled, so it stays numerically bit-identical to before this
+    parameter existed - several committed results depend on reproducing it.
+    """
+    if value_loss_mask not in VALUE_LOSS_MASK_CHOICES:
+        raise ValueError(f"value_loss_mask must be one of {VALUE_LOSS_MASK_CHOICES}, got {value_loss_mask!r}")
     net.train()
     total_policy_loss = 0.0
     total_value_loss = 0.0
+    total_value_loss_live = 0.0
     n_batches = 0
     n_examples = 0
 
@@ -223,8 +270,13 @@ def train_epoch(net: ColourWarsNet, loader: DataLoader, optimizer, device) -> di
         policy_logits, pred_values = net(states)
         log_probs = F.log_softmax(policy_logits, dim=1)
         policy_loss = -(policies * log_probs).sum(dim=1).mean()
-        value_loss = F.mse_loss(pred_values, values)
-        loss = policy_loss + value_loss
+        if value_loss_mask == "none":
+            value_loss = F.mse_loss(pred_values, values)
+        else:
+            mask = live_value_mask(states)
+            value_loss = ((pred_values - values) ** 2 * mask).sum() / mask.sum().clamp(min=1)
+        value_term = value_loss if value_loss_scale == 1.0 else value_loss_scale * value_loss
+        loss = policy_loss + value_term
 
         if not torch.isfinite(loss):
             raise FloatingPointError("non-finite training loss")
@@ -233,15 +285,28 @@ def train_epoch(net: ColourWarsNet, loader: DataLoader, optimizer, device) -> di
         loss.backward()
         optimizer.step()
 
+        # Reported for every arm regardless of which objective was optimised,
+        # because the optimised `value_loss` is not comparable across masks -
+        # "none" divides by MAX_PLAYERS and "live" by the live-slot count.
+        # Costs one extra masked mean per batch and affects no gradient.
+        with torch.no_grad():
+            live = live_value_mask(states)
+            total_value_loss_live += float(
+                (((pred_values.detach() - values) ** 2) * live).sum() / live.sum().clamp(min=1))
+
         total_policy_loss += policy_loss.item()
         total_value_loss += value_loss.item()
         n_batches += 1
         n_examples += states.shape[0]
 
+    denom = max(n_batches, 1)
     return {
-        "policy_loss": total_policy_loss / max(n_batches, 1),
-        "value_loss": total_value_loss / max(n_batches, 1),
-        "total_loss": (total_policy_loss + total_value_loss) / max(n_batches, 1),
+        "policy_loss": total_policy_loss / denom,
+        "value_loss": total_value_loss / denom,
+        "value_loss_live_slots": total_value_loss_live / denom,
+        "total_loss": (total_policy_loss + total_value_loss) / denom,
+        "value_loss_mask": value_loss_mask,
+        "value_loss_scale": value_loss_scale,
         "batches": n_batches,
         "examples": n_examples,
     }
@@ -404,6 +469,21 @@ def main():
                               "not directly comparable.")
     parser.add_argument("--eval-batch-size", type=int, default=64,
                          help="--eval-backend rust only: concurrent games per MCTS round")
+    # Opt-in and off by default, same convention as --symmetry-augment and
+    # --lr-decay-gamma: every result this project has recorded was produced
+    # under "none", and a changed default silently taking effect on a run
+    # nobody relaunched with it in mind has bitten this codebase before.
+    parser.add_argument("--value-loss-mask", choices=list(VALUE_LOSS_MASK_CHOICES), default="none",
+                         help="what the value MSE is averaged over. none (default): all MAX_PLAYERS "
+                              "slots, including the ones an n-player target never writes - in a "
+                              "pure-2p run that makes half the value objective 'predict zero for two "
+                              "slots that are always zero'. live: the live slots only, which both "
+                              "drops that and doubles the weight on real value signal. See "
+                              "G4_PREREGISTRATION.md.")
+    parser.add_argument("--value-loss-scale", type=float, default=1.0,
+                         help="multiplier on the value term. With --value-loss-mask live, 0.5 "
+                              "restores the per-live-slot weight 'none' had, so removing the "
+                              "dead-slot objective can be measured separately from reweighting it.")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--start-iteration", type=int, default=1,
@@ -480,7 +560,7 @@ def main():
 
     training_keys = ("epochs", "batch_size", "lr", "lr_decay_gamma", "lr_decay_every",
                      "lr_decay_start_iteration", "symmetry_augment", "replay_buffer_games",
-                     "allow_nondeterministic")
+                     "allow_nondeterministic", "value_loss_mask", "value_loss_scale")
     selfplay_keys = ("games_per_iter", "simulations", "selfplay_batch_size", "selfplay_backend", "seed",
                      "selfplay_max_moves", "game_termination_semantics", "training_regime")
     evaluation_keys = ("eval_games", "eval_openings", "opening_plies", "opening_temperature",
@@ -697,7 +777,9 @@ def main():
             epoch_metrics = []
             for epoch in range(args.epochs):
                 epoch_started = time.time()
-                stats = train_epoch(net, loader, optimizer, device)
+                stats = train_epoch(net, loader, optimizer, device,
+                                    value_loss_mask=args.value_loss_mask,
+                                    value_loss_scale=args.value_loss_scale)
                 stats.update({"epoch": epoch + 1, "runtime_sec": time.time() - epoch_started,
                               "learning_rate": effective_lr})
                 epoch_metrics.append(dict(stats))
