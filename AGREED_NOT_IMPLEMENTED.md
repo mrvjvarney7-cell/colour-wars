@@ -152,32 +152,64 @@ Last reconciled against the tree 2026-12-11.
 
 ## Front end
 
-- **A4: `?cwn=&mode=analysis`.** Approved design (2026-08-30): existing bare
-  `?cwn=` links keep meaning exactly what they mean today (a live,
-  continuable position); a new `&mode=analysis` query param opens the same
-  position in Analysis mode instead; a new "Share for analysis" action
-  alongside the existing Share button generates links with it. Not built -
-  the bug-hunt pass moved on to A5/B1 and then the eval-harness
-  investigation before reaching this.
+- ~~**A4: `?cwn=&mode=analysis`.**~~ **DONE (2026-12-11).** Existing bare
+  `?cwn=` links keep meaning exactly what they meant before - a live,
+  continuable position - and so does any link carrying a `mode` value this
+  build doesn't recognise, which is the case the routing test's
+  `cwn-mode-unknown` scenario exists to pin: links already sitting in
+  people's messages must not change behaviour. `&mode=analysis` opens the
+  same position in Analysis instead, via a new `loadPositionForAnalysis()`
+  split out of `openAnalysis()` so the link and the menu action reach one
+  shared implementation rather than two copies of the same assignments. New
+  "Share for analysis" button alongside Share, generating the link through a
+  shared `shareLinkForCurrentPosition(mode)` so the two buttons cannot
+  encode the same board differently. Covered at both ends: generation in
+  `run_browser_cwn_share_test.py` (exact equality against the plain link
+  plus `&mode=analysis`), reception in `run_browser_routing_test.py` (three
+  new scenarios).
 
-- **A5: opening temperature for the browser AI.** Approved design
-  (2026-08-30): `js/ai/mcts.js`'s `bestAction()` is deterministic (temperature
-  0) by design for play, which is why two identical bots replay an identical
-  game. Agreed fix: sample from the visit-count policy for the first several
-  plies (same shape as self-play's `temperature_moves`), greedy after -
-  explicitly NOT applied in Analysis mode or the eval bar, which must stay
-  reproducible. Not built.
+- ~~**A5: opening temperature for the browser AI.**~~ **DONE (2026-12-11).**
+  `MCTS.sampleActionByVisits()` samples a child in proportion to its visit
+  counts; `maybePlayAiTurn()` uses it for the first
+  `AI_OPENING_TEMPERATURE_PLIES` (10, matching selfplay.py's
+  `temperature_moves`) plies of a live game and `bestAction()` after. Kept a
+  separate function rather than a `temperature` argument on `bestAction()`,
+  so the reproducible path has no way to express randomness at all -
+  Analysis mode, the eval bar and Game Review are untouched and still
+  deterministic. The cost is real and was accepted rather than designed
+  around: inside those plies the AI can draw a move the search only glanced
+  at, so it plays slightly below its own strength in the opening. Covered by
+  `run_browser_ai_opening_temperature_test.py`, whose live-play half pins
+  `Math.random` to opposite extremes across two page loads and asserts the
+  AI's first move differs - which is only possible if sampling is really in
+  effect, since the search itself is deterministic.
 
-- **B1: console warnings on the four screen-render guard functions**
-  (`renderBotsScreen`, `renderEngineScreen`, `renderSettingsThemeButtons`,
-  `renderSettingsThinkTimeButtons`). Approved scope (2026-08-30): warn on
-  these four specifically, skip the ~15 smaller per-button micro-guards
-  elsewhere in `ui.js`. Not built.
+- ~~**B1: console warnings on the four screen-render guard functions.**~~
+  **DONE (2026-12-11), and it was three functions, not four.**
+  `renderBotsScreen`, `renderSettingsThemeButtons` and
+  `renderSettingsThinkTimeButtons` now warn through a shared
+  `warnMissingScreenElement()` naming the element and pointing at
+  `regen_browser_fixtures.py`, since a stale fixture or cached page is what
+  actually causes this. The fourth name in the original scope,
+  `renderEngineScreen`, does not exist and never did - the About screen is
+  static markup with no render step, so there is no guard there to warn
+  from. The ~15 smaller per-button guards stay silent as agreed.
 
-- **Permanent regression test for the hashchange mid-game guard.** A3
-  (2026-08-30) fixed the actual bug and verified it with a real, scripted
-  browser check, but that check was a one-off scratch script, not a
-  committed fixture - unlike every other guard behaviour in this codebase,
-  there's no permanent test that would catch this specific regression
-  recurring. Self-flagged in A3's own commit message, not something the user
-  asked for directly, but real.
+- ~~**Permanent regression test for the hashchange mid-game guard.**~~
+  **DONE (2026-12-11).** A3 (2026-08-30) fixed the bug and verified it with
+  a real scripted browser check, but that check was a throwaway script, so
+  nothing committed would have caught a regression. Now the `midgame-guard`
+  scenario in `run_browser_routing_test.py`: with a game in progress and
+  `confirm` declining, a bare hash write must keep the board AND restore
+  `#/game` having asked exactly once (the corrective write must not
+  re-prompt); then, accepting from the same state, the navigation must
+  actually happen - so a guard that simply blocked everything fails the
+  second half. Verified to fail by reverting the guard before committing it.
+
+## Verification note
+
+Every item marked DONE on 2026-12-11 was checked by breaking the behaviour
+on purpose and confirming the new test went red, then restoring. A test
+that has never failed is not yet known to test anything - and this file
+exists because of a pattern of things being believed done without that
+check.
