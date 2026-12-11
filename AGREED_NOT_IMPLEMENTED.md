@@ -12,43 +12,48 @@ it done with the commit) or whenever a new open item is agreed but not yet
 built. Keep entries short - the surrounding commit/conversation history is
 the record of *why*, this file is just the record of *what's outstanding*.
 
+Last reconciled against the tree 2026-12-11.
+
 ## Training pipeline
 
-- **Rust port of the paired-eval hot path (`--eval-backend rust`).** Built
-  and committed 2026-08-31 (6 commits: `game.rs` flat_owners/flat_counts
-  extraction, new `rust/src/paired_eval.rs` driver + 8 unit tests,
+- **Rust paired-eval backend (`--eval-backend rust`): verification debt.**
+  Built and committed 2026-08-31 (6 commits: `game.rs` flat_owners/
+  flat_counts extraction, `rust/src/paired_eval.rs` driver + 8 unit tests,
   `pybindings.rs`'s `run_batched_paired_eval_rust`, `evaluate.py`'s
   `board_from_flat`/`_play_paired_2p_games_batch_rust`/`eval_backend` param,
   `train.py`'s `--eval-backend`/`--eval-batch-size` flags, and
-  `compare_rust_eval.py` for parity verification). Motivated by iteration
-  41's real gate taking `iter_time_sec: 18067` (~5 hours) - confirming the
-  `py-spy`-based estimate from earlier - on a step that was never
-  Rust-accelerated, at a cost that applies to every future iteration too.
-  `--eval-backend` **defaults to `python`** (unchanged behaviour) and stays
-  that way - **do not flip the default without running
-  `compare_rust_eval.py` for real first and reviewing its output.** That
-  run itself is blocked on `maturin develop` being safe to run against the
-  shared environment: this is one long-running process (not one process per
-  iteration), so there is no natural "between subprocess launches" window
-  the way the original plan assumed - the live process has `colourwars_rs`
-  loaded continuously. Only genuinely safe options: pause training first,
-  or accept the (probably-recoverable: a clean file-in-use error, not
-  corruption) risk of running `maturin develop` while it's live. Needs an
-  explicit decision, not something to do unilaterally. The new Rust code
-  itself is verified as far as possible without that step: `cargo test`
-  (45/45 including the new module), and the PyO3 binding smoke-tested via
-  an isolated wheel build + throwaway venv (never touched the shared
-  environment or the live process).
+  `tests/compare_rust_eval.py` for parity verification). Motivated by
+  iteration 41's real gate taking ~5 hours on a step that was never
+  Rust-accelerated.
 
-- **`--eval-max-moves` raise.** Recommended at some point before this
-  document existed; never implemented. `git blame` shows exactly one commit
-  (`93224eb`) ever touched that line, at `default=300`, and nothing since.
-  Re-confirmed 2026-08-31 and **deliberately held at 300 for now** - draws
-  are pinned at exactly the cap (100% of the sample checked), so raising it
-  wouldn't change any observed outcome, and holding it constant keeps the
-  before/after comparison clean once the opening-sampler fix lands. Not a
-  live gap any more, but recording the history so "we decided to hold it"
-  isn't later misread as "nobody ever thought about it."
+  **Status reconciled 2026-12-11, and the picture is not the one this entry
+  used to describe.** The original blocker is gone: the blocker was running
+  `maturin develop` against a live long-running training process, and no
+  training process has been live since September. But `compare_rust_eval.py`
+  **still has not been run for real** - there is no output artifact for it
+  anywhere in the tree. Meanwhile all five official cap-1200 evaluations
+  (`eval_backend: "rust"` in every `result.json`) were produced by the
+  unverified backend, including both G3 `do_not_promote` decisions.
+
+  So the live gap inverted: `--eval-backend` still *defaults* to `python`
+  (`train.py:373`), but the results the project is actually reasoning from
+  came from `rust`. What exists as evidence is `evaluator_parity.py` /
+  `test_evaluator_strict_parity.py`, which proves strict Python/Rust parity
+  of the **MCTS evaluator** under fixed network outputs - real, committed,
+  green, but not the same claim as end-to-end parity of the paired-eval
+  driver. Running `compare_rust_eval.py` is now cheap and unblocked, and it
+  is a precondition for trusting the G2/G3 negative results as results about
+  the models rather than possibly about the backend.
+
+- ~~**`--eval-max-moves` raise.**~~ **DONE (2026-09-09)**, by the
+  cap-1200 boundary rather than by a bare default bump. Held deliberately at
+  300 through August - draws were pinned at exactly the cap in 100% of the
+  sample, so raising it in isolation would not have changed an observed
+  outcome, and holding it constant kept the opening-sampler before/after
+  comparison clean. The pre-registered `higher_cap_study.py` then supplied
+  the evidence to move it: 37 of 39 trajectories unresolved at 300
+  terminated naturally by 1,200. Now 1,200 under
+  `paired-2p-hard-cap1200-v2`; see `CAP1200_BOUNDARY.md`.
 
 - ~~**`--eval-simulations` default changed but never took effect.**~~ **DONE
   (2026-08-31).** Pinned explicitly to 100 on the iteration-41 restart
@@ -56,13 +61,15 @@ the record of *why*, this file is just the record of *what's outstanding*.
   exact item) - see the `harness_boundary` marker in `training_log.jsonl`
   and the restart command in this session's own transcript.
 
-- **Round-robin sanity check (iter_36 vs iter_29, iter_36 vs iter_26).**
-  Asked for early in the iterations-37-40 investigation, explicitly
-  deprioritised in favour of the iter_40-vs-iter_39/iter_40-vs-iter_36
-  comparisons ("the round-robin can wait"), never run. Likely superseded by
-  the opening-sampler-collapse finding - re-running it now, on the OLD
-  sampler, would just be measuring the same collapsed handful of scenarios
-  again. Worth redoing once the sampler fix lands, not before.
+- ~~**Round-robin sanity check (iter_36 vs iter_29, iter_36 vs iter_26).**~~
+  **CLOSED 2026-12-11 - superseded, will not be run.** Deprioritised during
+  the iterations-37-40 investigation, then superseded twice over: first by
+  the opening-sampler collapse (it would have re-measured the same handful
+  of scenarios), and now by the cap-1200 boundary. Every checkpoint it named
+  is a cap-300 artifact, so a round robin among them could not be compared
+  against anything produced under current semantics. The question it was
+  meant to answer - is the Elo chain real - is better served by evaluations
+  under one regime than by re-measuring the old one.
 
 - ~~**Opening-sampler fix**~~ **DONE (2026-08-31).** Validation test confirmed
   uniform-random openings hold their diversity through move 20-50 (89-93
@@ -79,15 +86,16 @@ the record of *why*, this file is just the record of *what's outstanding*.
   `train.py`'s call site didn't need touching. Side finding: this does NOT
   fix the stalemate/dropout problem - see the no-progress draw rule below.
 
-- **No-progress draw rule** (a chess-fifty-move-style draw after N plies with
-  no cell changing owner). Identified as the likely fix for the 100%-pinned-
-  at-cap stalemate pattern. The pending data point has now come in: even with
-  uniform-random openings, 34/34 (100%) of drawn games are still pinned at
-  exactly the 300-move cap - the opening-sampler fix does not touch this,
-  confirming it's a separate real problem, not an artifact of the collapsed
-  sampler. Still explicitly NOT yet agreed to build - this result was reported
-  and flagged "still open, don't build" per the 2026-08-31 approval message,
-  awaiting an actual go-ahead. Pending a decision, not yet a "yes."
+- ~~**No-progress draw rule**~~ (a chess-fifty-move-style draw after N plies
+  with no cell changing owner). **CLOSED 2026-09-09 - the evidence said it
+  was not needed.** It was the leading hypothesis for the 100%-pinned-at-cap
+  stalemate pattern, and was correctly never built on that hypothesis alone.
+  `higher_cap_study.py` then looked for the cycles such a rule would catch
+  and found none: no exact or D4-equivalent repetition anywhere in the
+  sample. The games were long, not cyclic. Raising the cap to 1,200 dropped
+  the cap rate from 44.5-59.5% (iterations 44-51) to 1.5-4.5% across the
+  G-series evaluations, which is the outcome the draw rule was wanted for.
+  Recorded here as a decided "no", not a forgotten "maybe".
 
 - ~~**Elo chain marker / reset for the opening-sampler fix.**~~ **DONE
   (2026-08-31).** One `harness_boundary` marker written to
@@ -125,6 +133,22 @@ the record of *why*, this file is just the record of *what's outstanding*.
   too. The iteration-41 restart used gamma=0.7, every=10,
   start_iteration=41 - a 30% cut every 10 iterations from this boundary,
   a judgment call (not user-specified numbers) flagged as such when made.
+
+- **G4 design: the training-signal question.** Open, and the main open
+  question on this track. G1 has not been beaten by anything: iterations
+  41-52 never promoted, G2 never promoted, G3 scored 0.460 with an
+  independent replication at 0.433. The `g3_epoch_sweep.py` result is the
+  sharp one - 1 epoch 0.493, 2 epochs 0.413, 3 epochs 0.485, 4 epochs 0.383,
+  with the paired E1-E4 difference 0.11 at P(>0) = 0.994. Training longer on
+  this data reliably produces a weaker model, while the value head moves
+  furthest of any parameter group (relative L2 0.86 from G1 after one epoch)
+  and disagrees with G1's value sign on 26-34% of 155k held-out positions.
+  That is a training-signal shape, not a search shape. **Explicitly not
+  agreed to build**: a G4 attempt should be designed around that hypothesis
+  with a pre-registered question, the way the cap study was, and should not
+  be another run under the G3 recipe. Blocked behind the
+  `compare_rust_eval.py` run above, which decides whether these negative
+  numbers are about the models at all.
 
 ## Front end
 
