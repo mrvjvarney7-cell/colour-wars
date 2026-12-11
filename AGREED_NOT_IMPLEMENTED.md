@@ -152,22 +152,47 @@ history, the log and the history win.
   start_iteration=41 - a 30% cut every 10 iterations from this boundary,
   a judgment call (not user-specified numbers) flagged as such when made.
 
-- **G4 design: the training-signal question.** Open, and the main open
-  question on this track. G1 has not been beaten by anything: iterations
-  41-52 never promoted, G2 never promoted, G3 scored 0.460 with an
-  independent replication at 0.433. The `g3_epoch_sweep.py` result is the
-  sharp one - 1 epoch 0.493, 2 epochs 0.413, 3 epochs 0.485, 4 epochs 0.383,
-  with the paired E1-E4 difference 0.11 at P(>0) = 0.994. Training longer on
-  this data reliably produces a weaker model, while the value head moves
-  furthest of any parameter group (relative L2 0.86 from G1 after one epoch)
-  and disagrees with G1's value sign on 26-34% of 155k held-out positions.
-  That is a training-signal shape, not a search shape. **Explicitly not
-  agreed to build**: a G4 attempt should be designed around that hypothesis
-  with a pre-registered question, the way the cap study was, and should not
-  be another run under the G3 recipe. **Not blocked**: the backend these
-  numbers came from was validated in September and replicated on this exact
-  pair on 2026-12-11 (see above), so "G3 is not stronger than G1" is a fact
-  about the models, not an artifact of the measuring apparatus.
+- **G4 design: the training-signal question.** **Designed 2026-12-11, not yet
+  run** - see `G4_PREREGISTRATION.md` for the pre-registered arms, endpoints
+  and falsification condition. Still the main open question on this track.
+
+  The shape of the problem, restated now that it has been measured: G1 has
+  not been beaten by anything (iterations 41-52, G2, and G3 at 0.460 with a
+  0.4325 replication), and the epoch sweep shows training monotonically hurts
+  (1 epoch 0.4925, 4 epochs 0.3825, paired difference 0.11 at P=0.994). The
+  loss barely moves across those four epochs - policy 2.2390 to 2.2362, value
+  0.4243 to 0.4235 - while the value head travels from relative L2 0.861 to
+  0.958 away from G1. And on the held-out corpus G3 is *better* than G1 at
+  the objective (policy cross-entropy 2.0495 vs 2.0616, top-1 0.5245 vs
+  0.5193) while playing worse.
+
+  The mechanism identified: `_records_to_examples` writes value targets only
+  for `range(n)` of `MAX_PLAYERS=4` slots, so in the pure-2p regime slots 2
+  and 3 are identically zero in every example (confirmed on all 155,301
+  held-out positions), while `train_epoch`'s `F.mse_loss` averages over all
+  four. Half the value loss is the objective "output zero for two things that
+  are always zero". The historical mixed regime had 80% of positions driving
+  three or four live slots, so this arrived with the move to pure 2p. The
+  fingerprint is in the weights: G3's predictions on the two dead slots are
+  ~100x tighter than G1's (sd 0.0002 vs 0.0260) while its live-slot spread
+  shrank (0.346 vs 0.366), and its late-phase variance explained regressed
+  (+29.4% vs G1's +31.2%) - which is where it costs games, because the value
+  head drives MCTS leaf evaluation while the policy head only supplies
+  priors.
+
+  Pre-registered as a staged test rather than a full generation: stage 1 is
+  a ~2.8h diagnostic ablation from G1 on the *existing* G3 replay, whose
+  control arm (the sweep's E1) is already run, with a dead-slot-removal arm
+  and a weight-doubling arm separated so the two effects cannot be
+  conflated. Stage 2 - an official G4 generation - happens only if stage 1
+  clears P(A1-A0>0) >= 0.95, a healthy gate, *and* both mechanism
+  predictions. A strength gain without the mechanism is recorded as
+  unexplained and does not trigger stage 2.
+
+  Rival hypotheses are written down too, so a null result is information:
+  H2, that G1 is simply at the ceiling of distilling its own 100-simulation
+  search into itself; and H3, corpus composition, where the longest 10% of
+  games hold 39.1% of positions.
 
 ## Front end
 
