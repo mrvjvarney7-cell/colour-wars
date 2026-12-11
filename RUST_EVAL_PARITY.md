@@ -1,18 +1,56 @@
 # Rust paired-eval backend: parity evidence
 
-Run 2026-12-11, closing the verification debt recorded in
-`AGREED_NOT_IMPLEMENTED.md`: `--eval-backend rust` was built on 2026-08-31
-and then used to produce **every** official cap-1200 evaluation, while
-`compare_rust_eval.py` - the script written specifically to justify
-trusting it - had never been run. The default was `python`; the results
-were `rust`.
+Second, independent parity replication, run 2026-12-11 under cap-1200
+semantics on the G3-vs-G1 pair.
 
-## Why it was runnable now
+## Correction: this was not the first run
 
-The original blocker was `maturin develop` against a long-running training
-process with `colourwars_rs` loaded continuously. That is gone twice over:
-no training process has been live since September, and no build was needed
-at all. The installed extension
+This document originally claimed `compare_rust_eval.py` had never been run.
+**That was wrong**, and the error is recorded here rather than quietly
+edited out, because believing it is what motivated this run in the first
+place.
+
+It was run at the iteration-44 backend switch on 2026-08-31/09-01:
+`iter_36.pt` (candidate) vs `iter_29.pt` (opponent), 30 openings / 60 games
+at `eval_simulations=100`. It did its job and **found a real bug** -
+`_play_paired_2p_games_batch_rust` indexed each opening's two seat-games by
+arrival order rather than by `candidate_seat`, so in Rust's concurrent
+slot-pool execution whichever game finished first could land in either
+position, and the comparison script's `zip()` pairing was frequently
+comparing python's seat-0 game against rust's seat-1 game. Fixed in
+`e685425`. Post-fix: final-position match 58/60 (96.7%), move-count 59/60
+(98.3%), decided-vs-capped 59/60 (98.3%), aggregate win-rate delta 0.8%.
+Four further search-level diagnostics that session (isolated positions, a
+ply-by-ply resync trace across five full games, 120 positions at realistic
+batch scale, and the production driver's own per-ply choices) found no bug
+in the MCTS port itself.
+
+The switch was then recorded the way this project records measuring-stick
+changes: `training_log.jsonl` carries an iteration-44 `harness_boundary`
+record with `eval_backend: "rust"` and `elo_chain_reset: true`, noting that
+`best.pt` was unchanged across it.
+
+Why the mistake happened, since the pattern matters more than the fact: the
+`AGREED_NOT_IMPLEMENTED.md` entry still described the original `maturin
+develop` blocker as live and was never updated when the run happened, and
+the run left no output artifact in the tree - its evidence lived in a
+gitignored `scratch_write_eval_backend_marker.py`, in `e685425`'s commit
+message, and in the training log. A stale document plus a missing artifact
+was read as proof of a negative. The lesson is the one this file's parent
+document already exists to teach: check the log and the git history before
+concluding that something never happened.
+
+So the standing of the Rust backend is better than this document first
+said: validated in September on 60 games, a real bug found and fixed by
+that validation, and now replicated below on the newer models and the
+newer cap.
+
+## Why this run was cheap
+
+The blocker the stale entry described - `maturin develop` against a
+long-running training process with `colourwars_rs` loaded continuously - was
+gone twice over: no training process has been live since September, and no
+build was needed at all. The installed extension
 (`site-packages/colourwars_rs/colourwars_rs.cp312-win_amd64.pyd`, dated
 2026-09-09 19:13) postdates every file in `rust/src` (latest
 `pybindings.rs`, 2026-09-09 18:20), so the binary already corresponds to
@@ -20,9 +58,11 @@ committed source.
 
 ## What was compared
 
-The actual pair whose verdict was in question: the G3 candidate against the
-G1 evaluation champion, under the production evaluation configuration from
-the official `result.json` files.
+The September run used `iter_36` vs `iter_29` under cap-300 semantics. This
+one deliberately picks what that could not cover: the G3 candidate against
+the G1 evaluation champion, under the cap-1200 production configuration from
+the official `result.json` files - newer models, newer semantics, and the
+specific pair whose `do_not_promote` verdict was in question.
 
 ```text
 python -u -m colourwars.tests.compare_rust_eval \
@@ -91,7 +131,8 @@ against the Rust-measured candidate; one game is not a direction.
 
 ## Does this change the G-series verdicts?
 
-No, and this is the question the whole exercise existed to answer.
+No - and while the premise that sent me looking was wrong, the calculation
+is still worth having written down.
 
 Take the observed 5% divergence rate at face value and apply it
 adversarially: on a 200-game official evaluation that is ~10 games, and if
@@ -127,13 +168,26 @@ cost is roughly flat. A real 200-game evaluation is the regime where the
 batching is fully fed, so the production speedup should exceed the 4.5x
 measured here.
 
-## Still open: the default
+## The default
 
-`--eval-backend` still defaults to `python` (`train.py:373`). Flipping it is
-a deliberate decision and remains unmade; this document is the evidence for
-making it, not the decision itself. The honest limit of that evidence is
-sample size: 20 games establishes that the backends agree to ~95% and
-constrains a defect to a small effect, but it is not the 200-opening run the
-script's docstring describes. The 2-opening probe run beforehand is *not*
-additional evidence - its openings are a prefix of this run's, so its games
-are a subset of these 20, not independent of them.
+Flipped `python` -> `rust` on 2026-12-11, on the user's explicit decision -
+the explicit decision `train.py`'s own help text had been waiting for since
+August. This aligns the default with what has actually been running since
+iteration 44; it changes no already-measured result, and no new
+`harness_boundary` marker is needed because the backend switch itself was
+already marked at iteration 44.
+
+`evaluate_vs_checkpoint_2p_paired`'s `eval_backend` parameter stays
+`"python"`, and the two now differ on purpose: `test_cap1200_regime`
+monkeypatches `_play_paired_2p_games`, the python backend function, so
+flipping the library default would route tests past their own fixtures.
+Every production caller passes the backend explicitly.
+
+The honest limit of the evidence in this document is sample size: 20 games
+shows the backends agree to ~95% and constrains a defect to a small effect,
+but it is not the 200-opening run the script's docstring describes. Taken
+with September's 60 games on a different pair and cap, and with that run
+having found and fixed a real bug, the backend is well supported - better
+supported than one 20-game run on its own. The 2-opening probe beforehand is
+*not* additional evidence: its openings are a prefix of this run's, so its
+games are a subset of these 20, not independent of them.

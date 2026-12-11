@@ -370,15 +370,38 @@ def main():
                          help="ply cap per paired-eval game before it's scored as a 0.5/0.5 draw "
                               "(engine-tournament adjudication convention - never discarded, so the "
                               "denominator can't silently shrink with however many games grind out)")
-    parser.add_argument("--eval-backend", choices=["rust", "python"], default="python",
-                         help="python (default): original pure-Python single-game MCTS gating path - "
-                              "the trusted, production path. rust: colourwars_rs paired-eval "
-                              "engine+MCTS (same Rust backend self-play already uses) - much faster, "
-                              "but eval directly gates promotion (unlike --selfplay-backend, which "
-                              "only affects training-data generation), so this stays python by "
-                              "default until compare_rust_eval.py's verification results are reviewed "
-                              "and this default is explicitly changed - not something to opt into "
-                              "casually on a real training run.")
+    # Default flipped python -> rust on 2026-12-11, which is the explicit
+    # decision the previous help text here said it was waiting for. The
+    # condition it named has been met twice: compare_rust_eval.py was run at
+    # the iteration-44 switch (30 openings/60 games, iter_36 vs iter_29 -
+    # which found and fixed the real seat-ordering bug in e685425, then
+    # scored 58/60 final-position and 59/60 decided-vs-capped agreement with
+    # a 0.8% win-rate delta), and again on 2026-12-11 under cap-1200
+    # semantics on the G3-vs-G1 pair (see RUST_EVAL_PARITY.md).
+    #
+    # This aligns the default with what has actually been running since
+    # iteration 44 - every official cap-1200 evaluation passed rust
+    # explicitly, and training_log.jsonl carries the harness_boundary marker
+    # for that switch. So this changes no result that has already been
+    # measured; it stops the default from contradicting the practice.
+    #
+    # evaluate_vs_checkpoint_2p_paired's own eval_backend parameter stays
+    # "python" deliberately, and the two are now different on purpose:
+    # test_cap1200_regime monkeypatches _play_paired_2p_games (the python
+    # backend function), so flipping the library default would route tests
+    # past their own fixtures. Every production caller passes it explicitly.
+    parser.add_argument("--eval-backend", choices=["rust", "python"], default="rust",
+                         help="rust (default): colourwars_rs batched paired-eval engine+MCTS, the "
+                              "same Rust backend self-play uses - what every official cap-1200 "
+                              "evaluation has used since iteration 44, and several times faster at "
+                              "real evaluation sizes (4.5x at 20 games, still improving at 40, since "
+                              "it batches concurrent games into each forward pass). python: the "
+                              "original pure-Python single-game MCTS path, kept as the reference "
+                              "implementation compare_rust_eval.py validates against - still correct, "
+                              "just slow (~5 hours per gate at eval_simulations=100). Eval directly "
+                              "gates promotion, so if you change this mid-run, write a "
+                              "harness_boundary marker: results either side of a backend change are "
+                              "not directly comparable.")
     parser.add_argument("--eval-batch-size", type=int, default=64,
                          help="--eval-backend rust only: concurrent games per MCTS round")
     parser.add_argument("--resume", action="store_true")

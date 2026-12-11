@@ -14,38 +14,54 @@ the record of *why*, this file is just the record of *what's outstanding*.
 
 Last reconciled against the tree 2026-12-11.
 
+A reconciliation pass is only as good as its sources. The 2026-12-11 pass
+got the Rust paired-eval entry wrong by trusting this file's own stale
+text over `training_log.jsonl` and `git log`, which both recorded what had
+actually happened. When an entry here disagrees with the log or the commit
+history, the log and the history win.
+
 ## Training pipeline
 
-- **Rust paired-eval backend (`--eval-backend rust`).** Built 2026-08-31.
-  The verification debt recorded here is **settled as of 2026-12-11**: the
-  debt was that every official cap-1200 evaluation ran `eval_backend:
-  "rust"` while `compare_rust_eval.py`, written specifically to justify
-  trusting it, had never been run. It has now been run for real, on the
-  actual G3-vs-G1 pair under production settings, and the full write-up is
-  `RUST_EVAL_PARITY.md`. Headline: every hard requirement passed on both
-  backends, Rust was bit-identical across two runs with identical inputs,
-  one game of twenty diverged (the floating-point tie-break cascade the
-  script predicts, not a bug), and `decided`-vs-capped agreement was 20/20,
-  which is where a systematic strength or looping difference would have
-  shown.
+- ~~**Rust paired-eval backend (`--eval-backend rust`).**~~ **DONE - and
+  this entry was itself the problem.** Built 2026-08-31. Validated 2026-09-01
+  and switched into use at iteration 44; default flipped to `rust`
+  2026-12-11. Full evidence in `RUST_EVAL_PARITY.md`.
 
-  The decision-relevant conclusion: applying the observed 5% divergence rate
-  adversarially to a 200-game evaluation shifts the paired mean by at most
-  0.05, which leaves both G3 bootstrap CI lower bounds (0.3925 and 0.3700)
-  far below the 0.50 the gate requires. **Both `do_not_promote` decisions are
-  robust to which backend produced them**, so the G-series negatives are
-  facts about the models - which is what the G4 item below was waiting on.
+  **Correction (2026-12-11).** On 2026-12-11 this entry was read as saying
+  the verification run had never happened, and a replication was run on that
+  basis. The premise was false. `compare_rust_eval.py` was run on
+  2026-08-31/09-01 (30 openings / 60 games, `iter_36` vs `iter_29`), it
+  **found a real bug** - the seat-ordering defect in
+  `_play_paired_2p_games_batch_rust`, fixed in `e685425` - and scored 58/60
+  final-position / 59/60 decided-vs-capped with a 0.8% win-rate delta after
+  the fix. The switch was marked properly: `training_log.jsonl` carries an
+  iteration-44 `harness_boundary` with `eval_backend: "rust"` and
+  `elo_chain_reset: true`.
 
-  Two things deliberately left open rather than quietly closed. First, the
-  **default is still `python`** (`train.py:373`); flipping it is a decision,
-  and `RUST_EVAL_PARITY.md` is the evidence for making it, not the making of
-  it. Second, that evidence is 20 games, not the 200 openings the script's
-  docstring describes - enough to constrain a defect to a small effect,
-  short of what the docstring asks for, and recorded that way on purpose.
-  Also worth knowing before anyone sizes a future run: the port's real
-  speedup only appears at scale (1.5x on 4 games, 4.5x on 20, with Rust's
-  per-game cost still falling at 40), because Rust batches concurrent games
-  into each forward pass and a small run leaves the batch budget idle.
+  This entry never recorded any of that. It kept describing the `maturin
+  develop` blocker as live, months after the work it was blocking had been
+  done, which is the exact failure this document exists to prevent - just
+  pointing the other way than expected. The usual failure is a decision
+  silently not done; this was a decision silently *done*, with the record
+  left stale. Worth noting that the stale text was convincing precisely
+  because it was detailed and cautious.
+
+  The replication it provoked is not wasted - it covers the newer models and
+  cap-1200 semantics that the September run could not (G3 vs G1, 20 games:
+  all hard requirements pass, Rust bit-identical across identical runs,
+  19/20 final-position, 20/20 decided-vs-capped). And it answered the
+  question that mattered: applying its 5% divergence rate adversarially to a
+  200-game evaluation moves the paired mean by at most 0.05, leaving both G3
+  CI lower bounds (0.3925, 0.3700) far below the 0.50 the gate requires, so
+  **both `do_not_promote` decisions are robust to which backend produced
+  them.**
+
+  The default now matches four months of practice rather than contradicting
+  it. No new boundary marker: the backend change itself was already marked at
+  iteration 44. `evaluate_vs_checkpoint_2p_paired`'s own `eval_backend`
+  parameter stays `"python"` on purpose - `test_cap1200_regime` monkeypatches
+  `_play_paired_2p_games`, so flipping the library default would route tests
+  past their own fixtures.
 
 - ~~**`--eval-max-moves` raise.**~~ **DONE (2026-09-09)**, by the
   cap-1200 boundary rather than by a bare default bump. Held deliberately at
@@ -148,10 +164,10 @@ Last reconciled against the tree 2026-12-11.
   That is a training-signal shape, not a search shape. **Explicitly not
   agreed to build**: a G4 attempt should be designed around that hypothesis
   with a pre-registered question, the way the cap study was, and should not
-  be another run under the G3 recipe. **No longer blocked**: the
-  `compare_rust_eval.py` run above (2026-12-11) established that these
-  negative numbers are about the models, not the backend, so the premise
-  this question rests on is now evidence rather than assumption.
+  be another run under the G3 recipe. **Not blocked**: the backend these
+  numbers came from was validated in September and replicated on this exact
+  pair on 2026-12-11 (see above), so "G3 is not stronger than G1" is a fact
+  about the models, not an artifact of the measuring apparatus.
 
 ## Front end
 
