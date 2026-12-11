@@ -85,18 +85,26 @@ def _sha256(path: Path) -> str:
 
 
 def _resolve_segment(recorded: str, store: ExperimentStore, run_id: str) -> Path:
-    """The manifest records the absolute path the store had when it was
-    written (it lived on D: then). Same filename, same verified hash."""
-    path = Path(recorded)
-    if path.exists():
-        return path
-    local = store.root / "selfplay" / run_id / path.name
-    if not local.exists():
-        raise FileNotFoundError(f"replay segment not found as {path} nor {local}")
-    return local
+    """Locate the replay segment, preferring the copy inside the store we were
+    pointed at over the absolute path recorded when the manifest was written
+    (the store lived on D: then, and that copy still exists on this machine).
+
+    Not cosmetic: measured 2026-12-11, the D: copy reads at ~127 MB/s against
+    ~4.9 GB/s for the store-local copy, and this file is 6.4GB read twice -
+    once to verify its hash, once to load it. The hash check below proves the
+    two copies are the same data either way, so preferring the fast one costs
+    nothing in provenance."""
+    name = Path(recorded).name
+    local = store.root / "selfplay" / run_id / name
+    if local.exists():
+        return local
+    recorded_path = Path(recorded)
+    if recorded_path.exists():
+        return recorded_path
+    raise FileNotFoundError(f"replay segment not found as {local} nor {recorded_path}")
 
 
-def run(root: Path, verify_segment_hash: bool = True) -> dict:
+def run(root: Path, verify_segment_hash: bool = True, arm_filter: str | None = None) -> dict:
     store = ExperimentStore(root)
     base = root / "diagnostics" / NAMESPACE
 
@@ -114,11 +122,26 @@ def run(root: Path, verify_segment_hash: bool = True) -> dict:
 
     official, parent = roles["learner_latest"], roles["evaluation_champion"]
     segment = _resolve_segment(official["replay_metadata"]["segments"][0], store, RUN_ID)
-    outputs = [base / f"{arm['label']}.pt" for arm in ARMS]
     manifest_path = base / "manifest.json"
-    if manifest_path.exists() or any(p.exists() for p in outputs):
-        raise FileExistsError(f"{NAMESPACE} namespace already contains artifacts")
     base.mkdir(parents=True, exist_ok=True)
+
+    # Resumable by arm. Each arm's checkpoint is written atomically as it
+    # finishes, so an interrupted run keeps whatever it completed; re-running
+    # skips those and does the rest. Refusing the whole namespace because a
+    # previous attempt got as far as declaring its manifest would mean
+    # deleting a declared-before-execution record to make progress, which is
+    # exactly the kind of provenance edit this store exists to prevent.
+    selected = [a for a in ARMS if arm_filter in (None, "all", a["arm"])]
+    if not selected:
+        raise ValueError(f"no arm matches {arm_filter!r}; choose from {[a['arm'] for a in ARMS]} or 'all'")
+    pending = [(a, base / f"{a['label']}.pt") for a in selected
+               if not (base / f"{a['label']}.pt").exists()]
+    already = [a["arm"] for a in selected if (base / f"{a['label']}.pt").exists()]
+    if already:
+        print(json.dumps({"stage": "resume", "arms_already_complete": already,
+                          "arms_pending": [a["arm"] for a, _ in pending]}), flush=True)
+    if not pending:
+        return {"stage": "nothing-to-do", "arms_already_complete": already}
 
     expected_hash = official["replay_metadata"]["segment_sha256"]
     observed_hash = _sha256(segment) if verify_segment_hash else None
@@ -144,10 +167,26 @@ def run(root: Path, verify_segment_hash: bool = True) -> dict:
                      "shuffle": True, "symmetry_augmentation": "random-on-access D4",
                      "optimizer": "Adam continuity from G1",
                      "identical_to_control_except": "value loss only"},
-        "outputs": [str(p.resolve()) for p in outputs], "created_at": time.time(),
+        "outputs": [str((base / f"{a['label']}.pt").resolve()) for a in ARMS],
+        "created_at": time.time(),
     }
-    atomic_json_write(manifest_path, manifest)
+    reused_declaration = manifest_path.exists()
+    if reused_declaration:
+        # The pre-declaration stands as written. Confirm this run is still the
+        # experiment that was declared, then leave the record alone.
+        declared = json.loads(manifest_path.read_text(encoding="utf-8"))
+        for field in ("hypothesis", "control_arm"):
+            if declared.get(field) != manifest[field]:
+                raise RuntimeError(f"declared manifest {field} differs from this run's - "
+                                   "refusing to silently supersede a pre-declaration")
+        if [a["arm"] for a in declared.get("arms", [])] != [a["arm"] for a in ARMS]:
+            raise RuntimeError("declared manifest arms differ from this run's")
+        if declared["replay"]["sha256"] != manifest["replay"]["sha256"]:
+            raise RuntimeError("declared manifest pins a different replay segment")
+    else:
+        atomic_json_write(manifest_path, manifest)
     print(json.dumps({"stage": "manifest", "segment": str(segment),
+                      "reused_existing_declaration": reused_declaration,
                       "segment_sha256_verified": bool(verify_segment_hash)}), flush=True)
 
     seg = torch.load(segment, map_location="cpu", weights_only=False)
@@ -166,7 +205,7 @@ def run(root: Path, verify_segment_hash: bool = True) -> dict:
     snapshots = []
     overall_start = time.time()
 
-    for arm, out in zip(ARMS, outputs):
+    for arm, out in pending:
         net = ColourWarsNet().to(device)
         opt = torch.optim.Adam(net.parameters(), lr=.001, weight_decay=1e-4)
         load_into_training(parent, net, opt)
@@ -228,16 +267,23 @@ def run(root: Path, verify_segment_hash: bool = True) -> dict:
                     "optimizer_steps": _steps(opt), "metric": metric,
                     "parameter_movement": distances, "path": str(out.resolve())}
         snapshots.append(snapshot)
-        atomic_json_write(base / "training-progress.json", {"schema_version": 1,
+        progress_path = base / "training-progress.json"
+        existing = []
+        if progress_path.exists():
+            existing = [s for s in json.loads(progress_path.read_text(encoding="utf-8")).get("snapshots", [])
+                        if s.get("arm") not in {x["arm"] for x in snapshots}]
+        atomic_json_write(progress_path, {"schema_version": 1,
             "diagnostic_only": True, "promotion_eligible": False, "official_lineage": False,
-            "control_arm": CONTROL, "snapshots": snapshots})
+            "control_arm": CONTROL, "snapshots": existing + snapshots})
         print(json.dumps({k: snapshot[k] for k in
                           ("arm", "model_id", "model_content_hash", "metric")}), flush=True)
 
+    hashes = {s["arm"]: s["model_content_hash"] for s in snapshots}
     return {"snapshots": [{k: s[k] for k in ("arm", "model_id", "model_content_hash", "metric")}
                           for s in snapshots],
+            "arms_already_complete": already,
             "total_runtime_seconds": time.time() - overall_start,
-            "arms_differ": snapshots[0]["model_content_hash"] != snapshots[1]["model_content_hash"]}
+            "arms_differ": len(set(hashes.values())) == len(hashes)}
 
 
 def main():
@@ -245,9 +291,12 @@ def main():
     parser.add_argument("--root", required=True, type=Path)
     parser.add_argument("--skip-segment-hash", action="store_true",
                         help="skip the 6.4GB replay hash verification (default: verify)")
+    parser.add_argument("--arm", default="all", choices=[a["arm"] for a in ARMS] + ["all"],
+                        help="run a single arm (~1h) instead of all of them; arms already "
+                             "written are skipped either way, so this is resumable")
     args = parser.parse_args()
-    print(json.dumps(run(args.root, verify_segment_hash=not args.skip_segment_hash),
-                     indent=2, default=str))
+    print(json.dumps(run(args.root, verify_segment_hash=not args.skip_segment_hash,
+                         arm_filter=args.arm), indent=2, default=str))
 
 
 if __name__ == "__main__":
