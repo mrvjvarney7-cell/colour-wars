@@ -46,6 +46,7 @@ from colourwars.experiment import (
 )
 from colourwars.network import ColourWarsNet
 from colourwars.parameter_diagnostics import movement
+from colourwars.replay_pack import PackedReplayDataset, pack_paths
 from colourwars.train import ReplayDataset, train_epoch
 
 RUN_ID = "cap1200-v2-from-legacy-iter52"
@@ -104,11 +105,21 @@ def _resolve_segment(recorded: str, store: ExperimentStore, run_id: str) -> Path
     raise FileNotFoundError(f"replay segment not found as {local} nor {recorded_path}")
 
 
-def run(root: Path, verify_segment_hash: bool = True, arm_filter: str | None = None) -> dict:
+def run(root: Path, verify_segment_hash: bool = True, arm_filter: str | None = None,
+        pack_dir: Path | None = None) -> dict:
     store = ExperimentStore(root)
     base = root / "diagnostics" / NAMESPACE
 
     state = store.load_run_state(RUN_ID)
+    if state is None:
+        # Overwhelmingly means --root points somewhere that isn't the store
+        # (a relative path resolved against the wrong working directory, say).
+        # Worth naming explicitly: the bare .get() below reported this as
+        # AttributeError: 'NoneType' has no attribute 'get', which says
+        # nothing about the actual mistake.
+        raise RuntimeError(f"no run state for {RUN_ID!r} under {store.root} - "
+                           f"is --root the experiment store? expected "
+                           f"{store.run_state_path(RUN_ID)}")
     if state.get("active_attempt") is not None or state.get("next_generation_number") != 4:
         raise RuntimeError("official G3 attempt is not complete and idle")
     roles = {r: store.load_checkpoint(r) for r in
@@ -163,6 +174,7 @@ def run(root: Path, verify_segment_hash: bool = True, arm_filter: str | None = N
         "replay": {"path": str(segment.resolve()), "recorded_path": official["replay_metadata"]["segments"][0],
                    "games": GAMES, "positions": POSITIONS, "sha256": expected_hash,
                    "sha256_verified": bool(verify_segment_hash), "two_player_only": True},
+        "dataset_source_note": "objects or packed-memmap; see replay_pack.py",
         "training": {"epochs_per_arm": 1, "batch_size": 64, "learning_rate": LR, "seed": SEED,
                      "shuffle": True, "symmetry_augmentation": "random-on-access D4",
                      "optimizer": "Adam continuity from G1",
@@ -189,17 +201,49 @@ def run(root: Path, verify_segment_hash: bool = True, arm_filter: str | None = N
                       "reused_existing_declaration": reused_declaration,
                       "segment_sha256_verified": bool(verify_segment_hash)}), flush=True)
 
-    seg = torch.load(segment, map_location="cpu", weights_only=False)
-    games = seg["games"]
-    if len(games) != GAMES or sum(map(len, games)) != POSITIONS:
-        raise RuntimeError("official replay count mismatch")
-    if any(_players(e) != 2 for game in games for e in game):
-        raise RuntimeError("official replay is not pure 2p")
-    flat = [e for game in games for e in game]
-    replay = [{"source_model_id": parent["model_id"], "attempt_id": 3,
-               "segment": str(segment.resolve()), "game_index": i,
-               "num_players": 2, "examples": game} for i, game in enumerate(games)]
-    print(json.dumps({"stage": "replay-loaded", "games": len(games), "positions": len(flat)}), flush=True)
+    # Prefer the packed memmap form when it exists. Not a convenience: holding
+    # this segment as 2.5M TrainingExample objects drove system commit to
+    # 35.9GB against a 39.2GB limit on this 15.9GB machine, which is permanent
+    # paging - 81s of CPU in 33 minutes, GPU at 2%, no training progress at
+    # all. See replay_pack.py, whose tests assert the packed form is
+    # interchangeable with the object path for the same index and RNG state.
+    pack_dir = pack_dir or segment.with_suffix(".packed")
+    if pack_paths(pack_dir)["index"].exists():
+        dataset_source = "packed-memmap"
+        dataset = PackedReplayDataset(pack_dir, symmetry_augment=True)
+        pack_index = dataset.index
+        if pack_index["positions"] != POSITIONS or pack_index["games"] != GAMES:
+            raise RuntimeError(f"packed replay counts {pack_index['games']}/{pack_index['positions']} "
+                               f"!= expected {GAMES}/{POSITIONS}")
+        if pack_index.get("segment_sha256") not in (None, expected_hash):
+            raise RuntimeError("packed replay was built from a different segment")
+        # The full pure-2p scan already passed on the objects; this re-checks a
+        # stride of the packed arrays so a packing fault cannot slip through
+        # alongside the per-game witness hashes the pack records.
+        onehot = dataset.states[::4999, MAX_PLAYERS + 2:MAX_PLAYERS + 5, 0, 0]
+        if not np.all(np.argmax(onehot, axis=1) == 0):
+            raise RuntimeError("packed replay is not pure 2p")
+        replay = [{"source_model_id": parent["model_id"], "attempt_id": 3,
+                   "segment": str(segment.resolve()), "game_index": i, "num_players": 2}
+                  for i in range(GAMES)]
+        print(json.dumps({"stage": "replay-ready", "source": dataset_source,
+                          "pack_dir": str(pack_dir), "games": GAMES,
+                          "positions": pack_index["positions"]}), flush=True)
+    else:
+        dataset_source = "objects"
+        seg = torch.load(segment, map_location="cpu", weights_only=False)
+        games = seg["games"]
+        if len(games) != GAMES or sum(map(len, games)) != POSITIONS:
+            raise RuntimeError("official replay count mismatch")
+        if any(_players(e) != 2 for game in games for e in game):
+            raise RuntimeError("official replay is not pure 2p")
+        flat = [e for game in games for e in game]
+        dataset = ReplayDataset(flat, symmetry_augment=True)
+        replay = [{"source_model_id": parent["model_id"], "attempt_id": 3,
+                   "segment": str(segment.resolve()), "game_index": i,
+                   "num_players": 2, "examples": game} for i, game in enumerate(games)]
+        print(json.dumps({"stage": "replay-ready", "source": dataset_source,
+                          "games": len(games), "positions": len(flat)}), flush=True)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     snapshots = []
@@ -218,7 +262,7 @@ def run(root: Path, verify_segment_hash: bool = True, arm_filter: str | None = N
         random.seed(SEED); np.random.seed(SEED % 2**32); torch.manual_seed(SEED)
         if torch.cuda.is_available():
             torch.cuda.manual_seed_all(SEED)
-        loader = DataLoader(ReplayDataset(flat, symmetry_augment=True), batch_size=64, shuffle=True)
+        loader = DataLoader(dataset, batch_size=64, shuffle=True)
 
         started = time.time()
         metric = train_epoch(net, loader, opt, device,
@@ -239,7 +283,8 @@ def run(root: Path, verify_segment_hash: bool = True, arm_filter: str | None = N
                 "arm": arm["arm"], "value_loss_mask": arm["value_loss_mask"],
                 "value_loss_scale": arm["value_loss_scale"], "intent": arm["intent"]},
             selfplay_config={"new_selfplay": False, "games": GAMES, "two_player_only": True,
-                "simulations": 100, "backend": "rust", "cap": 1200, "segment": str(segment.resolve())},
+                "simulations": 100, "backend": "rust", "cap": 1200, "segment": str(segment.resolve()),
+                "dataset_source": dataset_source},
             evaluation_config={"diagnostic_only": True, "promotion_eligible": False,
                 "player_count": 2, "simulations": 100, "cap": 1200, "paired_bootstrap": True},
             replay=replay, replay_metadata={"schema_version": 2, "game_count": GAMES,
@@ -291,12 +336,15 @@ def main():
     parser.add_argument("--root", required=True, type=Path)
     parser.add_argument("--skip-segment-hash", action="store_true",
                         help="skip the 6.4GB replay hash verification (default: verify)")
+    parser.add_argument("--pack-dir", type=Path, default=None,
+                        help="packed memmap replay directory (default: <segment>.packed). Used "
+                             "when it exists; see replay_pack.py")
     parser.add_argument("--arm", default="all", choices=[a["arm"] for a in ARMS] + ["all"],
                         help="run a single arm (~1h) instead of all of them; arms already "
                              "written are skipped either way, so this is resumable")
     args = parser.parse_args()
     print(json.dumps(run(args.root, verify_segment_hash=not args.skip_segment_hash,
-                         arm_filter=args.arm), indent=2, default=str))
+                         arm_filter=args.arm, pack_dir=args.pack_dir), indent=2, default=str))
 
 
 if __name__ == "__main__":
