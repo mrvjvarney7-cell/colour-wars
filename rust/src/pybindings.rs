@@ -264,7 +264,8 @@ pub struct PyEvalGameRecord {
 #[pyfunction]
 #[pyo3(signature = (
     candidate_forward_fn, opponent_forward_fn, opening_actions,
-    num_simulations, batch_size, mid_checkpoint_ply=20, max_moves=1200, c_puct=1.5
+    num_simulations, batch_size, mid_checkpoint_ply=20, max_moves=1200, c_puct=1.5,
+    opponent_num_simulations=None
 ))]
 #[allow(clippy::too_many_arguments)]
 fn run_batched_paired_eval_rust(
@@ -277,6 +278,7 @@ fn run_batched_paired_eval_rust(
     mid_checkpoint_ply: usize,
     max_moves: usize,
     c_puct: f64,
+    opponent_num_simulations: Option<usize>,
 ) -> PyResult<Vec<PyEvalGameRecord>> {
     let mut candidate_closure = |states: &[f32], k: usize| -> (Vec<f32>, Vec<f32>) {
         let flat = PyArray1::from_slice_bound(py, states);
@@ -311,11 +313,14 @@ fn run_batched_paired_eval_rust(
         (policy_vec, value_vec)
     };
 
-    let results = paired_eval::run_batched_paired_eval(
+    // opponent_num_simulations defaults to num_simulations, which is exactly
+    // the old symmetric call - every existing caller is unaffected.
+    let results = paired_eval::run_batched_paired_eval_asymmetric(
         &mut candidate_closure,
         &mut opponent_closure,
         &opening_actions,
         num_simulations,
+        opponent_num_simulations.unwrap_or(num_simulations),
         batch_size,
         mid_checkpoint_ply,
         max_moves,

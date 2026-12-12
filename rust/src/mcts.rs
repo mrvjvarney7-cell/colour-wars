@@ -253,6 +253,17 @@ impl Tree {
         pi
     }
 
+    /// The network's own prior over the root's legal actions (0 elsewhere) -
+    /// what a 0-simulation player plays from. Only meaningful once the root
+    /// is expanded, which run_batched_mcts always does in its round 0.
+    pub fn root_prior_policy(&self) -> Vec<f32> {
+        let mut pi = vec![0f32; ACTION_DIM];
+        for &(action, idx) in &self.nodes[0].children {
+            pi[action] = self.nodes[idx].prior;
+        }
+        pi
+    }
+
     /// Raw (unnormalised) per-action visit counts at the root, 0 for
     /// illegal/unvisited actions - for diagnostics comparing search
     /// behaviour directly (e.g. against mcts.py's root.children[a].visit_count)

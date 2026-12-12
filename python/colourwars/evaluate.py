@@ -422,7 +422,7 @@ def board_from_flat(owners: list, counts: list, rows: int, cols: int) -> list:
 
 def _play_paired_2p_games_batch_rust(candidate_net: ColourWarsNet, opponent_net: ColourWarsNet, device,
                                       num_simulations: int, openings: list, max_moves: int,
-                                      batch_size: int) -> list:
+                                      batch_size: int, opponent_num_simulations: int | None = None) -> list:
     """Bulk Rust-backed equivalent of calling _play_paired_2p_games once per
     opening - one call to colourwars_rs.run_batched_paired_eval_rust covers
     every opening's both seat assignments at once, batching MCTS leaf
@@ -443,6 +443,9 @@ def _play_paired_2p_games_batch_rust(candidate_net: ColourWarsNet, opponent_net:
         candidate_fn, opponent_fn,
         [o["opening_actions"] for o in openings],
         num_simulations=num_simulations, batch_size=batch_size,
+        # Only passed when set, so the symmetric call is byte-for-byte the one
+        # every existing evaluation made.
+        **({} if opponent_num_simulations is None else {"opponent_num_simulations": opponent_num_simulations}),
         mid_checkpoint_ply=MID_GAME_DISTINCTNESS_CHECKPOINT, max_moves=max_moves,
     )
 
@@ -488,6 +491,7 @@ def evaluate_vs_checkpoint_2p_paired(
     confidence: float = 0.95, max_cap_rate: float = DEFAULT_MAX_CAP_RATE,
     practical_margin: float = 0.0, candidate_identity: dict | None = None,
     opponent_identity: dict | None = None, raise_on_legacy_distinctness: bool = True,
+    opponent_num_simulations: int | None = None,
 ) -> dict:
     """The promotion-gating metric: 2-player only (a 55% bar is only
     meaningful in a symmetric two-player match - a 3/4-player free-for-all's
@@ -546,6 +550,12 @@ def evaluate_vs_checkpoint_2p_paired(
       for the rust backend - concurrent games per MCTS round.
     """
     del opening_temperature  # unused - see docstring
+    # opponent_num_simulations (rust backend only): the opponent searches with
+    # its own budget, for search-budget diagnostics. None means both sides
+    # use num_simulations, as every promotion evaluation does. 0 means the
+    # side plays its raw policy argmax (see paired_eval.rs).
+    if opponent_num_simulations is not None and eval_backend != "rust":
+        raise ValueError("opponent_num_simulations needs eval_backend='rust'")
 
     opponent = ColourWarsNet().to(device)
     opponent.load_state_dict(_load_model_state(checkpoint_path, device))
@@ -557,7 +567,8 @@ def evaluate_vs_checkpoint_2p_paired(
 
     if eval_backend == "rust":
         per_opening_games = _play_paired_2p_games_batch_rust(
-            net, opponent, device, num_simulations, openings, max_moves, eval_batch_size
+            net, opponent, device, num_simulations, openings, max_moves, eval_batch_size,
+            opponent_num_simulations=opponent_num_simulations,
         )
     elif eval_backend == "python":
         per_opening_games = None  # computed inline per-opening below, as before this flag existed
@@ -617,6 +628,7 @@ def evaluate_vs_checkpoint_2p_paired(
         "evaluation_semantics": EVALUATION_SEMANTICS_VERSION,
         "game_termination_semantics": GAME_TERMINATION_SEMANTICS,
         "evaluation_config": {"num_openings": num_openings, "num_simulations": num_simulations,
+                              "opponent_num_simulations": opponent_num_simulations,
                               "opening_plies": opening_plies, "max_moves": max_moves,
                               "evaluation_semantics": EVALUATION_SEMANTICS_VERSION,
                               "game_termination_semantics": GAME_TERMINATION_SEMANTICS,

@@ -150,7 +150,15 @@ fn fill_slot(
 }
 
 fn apply_move_and_advance(slots: &mut [Option<EvalSlot>], i: usize, tree: &Tree, mid_checkpoint_ply: usize) {
-    let pi = tree.visit_count_policy();
+    // With num_simulations == 0 no child is ever visited, so the visit policy
+    // is all zeros and argmax would silently pick action 0. That case means
+    // "play the raw network policy", so fall back to the root priors. With
+    // any simulations at all the visit total is positive and this is the
+    // unchanged visit-count argmax.
+    let mut pi = tree.visit_count_policy();
+    if pi.iter().all(|&p| p == 0.0) {
+        pi = tree.root_prior_policy();
+    }
     let action = argmax(&pi);
     let row = action / COLS;
     let col = action % COLS;
@@ -179,6 +187,28 @@ pub fn run_batched_paired_eval(
     opponent_forward_fn: &mut ForwardFn,
     openings: &[Vec<usize>],
     num_simulations: usize,
+    batch_size: usize,
+    mid_checkpoint_ply: usize,
+    max_moves: usize,
+    c_puct: f64,
+) -> Vec<EvalGameResult> {
+    run_batched_paired_eval_asymmetric(
+        candidate_forward_fn, opponent_forward_fn, openings, num_simulations, num_simulations,
+        batch_size, mid_checkpoint_ply, max_moves, c_puct,
+    )
+}
+
+/// As run_batched_paired_eval, but each side searches with its own
+/// simulation count - for strength-vs-search-budget diagnostics (e.g. a
+/// network's raw policy at 0 simulations against itself at 100). With equal
+/// counts it is exactly run_batched_paired_eval.
+#[allow(clippy::too_many_arguments)]
+pub fn run_batched_paired_eval_asymmetric(
+    candidate_forward_fn: &mut ForwardFn,
+    opponent_forward_fn: &mut ForwardFn,
+    openings: &[Vec<usize>],
+    candidate_num_simulations: usize,
+    opponent_num_simulations: usize,
     batch_size: usize,
     mid_checkpoint_ply: usize,
     max_moves: usize,
@@ -231,10 +261,10 @@ pub fn run_batched_paired_eval(
             opp_indices.iter().map(|&i| Tree::new_root(slots[i].as_ref().unwrap().state.clone())).collect();
 
         if !cand_trees.is_empty() {
-            run_batched_mcts(&mut cand_trees, candidate_forward_fn, num_simulations, c_puct, 0.3, 0.25, false, &mut rng);
+            run_batched_mcts(&mut cand_trees, candidate_forward_fn, candidate_num_simulations, c_puct, 0.3, 0.25, false, &mut rng);
         }
         if !opp_trees.is_empty() {
-            run_batched_mcts(&mut opp_trees, opponent_forward_fn, num_simulations, c_puct, 0.3, 0.25, false, &mut rng);
+            run_batched_mcts(&mut opp_trees, opponent_forward_fn, opponent_num_simulations, c_puct, 0.3, 0.25, false, &mut rng);
         }
 
         for (pos, &i) in cand_indices.iter().enumerate() {
@@ -273,6 +303,58 @@ mod tests {
         let mut cand: Box<ForwardFn> = Box::new(dummy_forward_fn);
         let mut opp: Box<ForwardFn> = Box::new(dummy_forward_fn);
         run_batched_paired_eval(&mut *cand, &mut *opp, openings, num_simulations, 8, 20, max_moves, 1.5)
+    }
+
+    /// Logits rising with action index, so the raw policy's argmax is always
+    /// the highest-numbered legal action.
+    fn ascending_forward_fn(_states: &[f32], k: usize) -> (Vec<f32>, Vec<f32>) {
+        let mut logits = Vec::with_capacity(k * crate::mcts::ACTION_DIM);
+        for _ in 0..k {
+            for a in 0..crate::mcts::ACTION_DIM {
+                logits.push(a as f32);
+            }
+        }
+        (logits, vec![0f32; k * crate::encoding::MAX_PLAYERS])
+    }
+
+    #[test]
+    fn zero_simulations_plays_the_raw_policy_argmax() {
+        // Before the prior fallback, a 0-simulation player saw an all-zero
+        // visit policy and argmax returned action 0 every move.
+        let openings = vec![vec![24usize, 17usize], vec![10, 30, 5]];
+        let mut cand: Box<ForwardFn> = Box::new(ascending_forward_fn);
+        let mut opp: Box<ForwardFn> = Box::new(ascending_forward_fn);
+        let results = run_batched_paired_eval_asymmetric(&mut *cand, &mut *opp, &openings, 0, 0, 8, 20, 30, 1.5);
+        assert_eq!(results.len(), 4);
+        for r in &results {
+            let mut state = build_slot(r.opening_index, r.candidate_seat, &openings[r.opening_index], 20).state;
+            assert!(!r.search_moves.is_empty());
+            for &action in &r.search_moves {
+                let player = state.current_player_index as u8;
+                let has_moved = state.players[player as usize].has_moved;
+                let best_legal = (0..ROWS * COLS)
+                    .filter(|&a| game::is_valid_move(&state.board, (a / COLS) as i32, (a % COLS) as i32, player, has_moved))
+                    .max()
+                    .unwrap();
+                assert_eq!(action, best_legal);
+                state = game::play_move(&state, action / COLS, action % COLS).state;
+            }
+        }
+    }
+
+    #[test]
+    fn asymmetric_with_equal_counts_matches_symmetric() {
+        let openings = vec![vec![24usize, 17usize], vec![10, 30, 5]];
+        let a = run_dummy(&openings, 4, 40);
+        let mut cand: Box<ForwardFn> = Box::new(dummy_forward_fn);
+        let mut opp: Box<ForwardFn> = Box::new(dummy_forward_fn);
+        let b = run_batched_paired_eval_asymmetric(&mut *cand, &mut *opp, &openings, 4, 4, 8, 20, 40, 1.5);
+        let key = |r: &EvalGameResult| (r.opening_index, r.candidate_seat, r.search_moves.clone(), r.move_count);
+        let mut ka: Vec<_> = a.iter().map(key).collect();
+        let mut kb: Vec<_> = b.iter().map(key).collect();
+        ka.sort();
+        kb.sort();
+        assert_eq!(ka, kb);
     }
 
     #[test]

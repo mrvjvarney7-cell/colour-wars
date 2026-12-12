@@ -23,7 +23,7 @@ def identity(bundle):
 
 def run(root: Path, evaluation_id: str, candidate_ref: str, opponent_ref: str,
         seed: int, openings_count: int = 100, simulations: int = 100, cap: int = 1200,
-        namespace: str = "diagnostic-overnight-g2"):
+        namespace: str = "diagnostic-overnight-g2", opponent_simulations: int | None = None):
     store = ExperimentStore(root)
     candidate = store.load_checkpoint(candidate_ref)
     opponent = store.load_checkpoint(opponent_ref)
@@ -45,9 +45,12 @@ def run(root: Path, evaluation_id: str, candidate_ref: str, opponent_ref: str,
           "num_openings": openings_count, "evaluation_max_moves": cap,
           "evaluation_semantics": EVALUATION_SEMANTICS_VERSION,
           "game_termination_semantics": GAME_TERMINATION_SEMANTICS, "num_simulations": simulations,
+          "opponent_num_simulations": opponent_simulations,
           "root_noise": False, "temperature": 0, "eval_backend": "rust", "eval_batch_size": 64,
           "openings": openings})
     manifest = json.loads(manifest_path.read_text())
+    if manifest.get("opponent_num_simulations") != opponent_simulations or manifest["num_simulations"] != simulations:
+        raise RuntimeError("declared manifest's simulation budget differs from this run's")
     if result_path.exists(): return json.loads(result_path.read_text())
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     net = ColourWarsNet().to(device); net.load_state_dict(candidate["model_state"]); net.eval()
@@ -57,7 +60,7 @@ def run(root: Path, evaluation_id: str, candidate_ref: str, opponent_ref: str,
       eval_backend="rust", eval_batch_size=64, openings=manifest["openings"], bootstrap_seed=seed,
       bootstrap_samples=10_000, confidence=.95, max_cap_rate=.35, practical_margin=0.0,
       candidate_identity=identity(candidate), opponent_identity=identity(opponent),
-      raise_on_legacy_distinctness=False)
+      raise_on_legacy_distinctness=False, opponent_num_simulations=opponent_simulations)
     result.update({"evaluation_id": evaluation_id, "diagnostic_only": True, "promotion_eligible": False,
                    "official_lineage": False,
                    "runtime_seconds": time.time() - started,
@@ -72,7 +75,10 @@ def main():
     p.add_argument("--seed",type=int,required=True);p.add_argument("--openings",type=int,default=100)
     p.add_argument("--simulations",type=int,default=100);p.add_argument("--cap",type=int,default=1200)
     p.add_argument("--namespace",default="diagnostic-overnight-g2")
-    a=p.parse_args();r=run(a.root,a.id,a.candidate,a.opponent,a.seed,a.openings,a.simulations,a.cap,a.namespace)
+    p.add_argument("--opponent-simulations",type=int,default=None,
+                   help="opponent's own MCTS budget (default: same as --simulations); 0 = raw policy")
+    a=p.parse_args();r=run(a.root,a.id,a.candidate,a.opponent,a.seed,a.openings,a.simulations,a.cap,a.namespace,
+                           a.opponent_simulations)
     print(json.dumps({"id":a.id,"wins":r["wins"],"draws":r["draws"],"losses":r["losses"],
                       "score":r["win_rate"],"gate":r["gate"],"runtime_seconds":r["runtime_seconds"]},indent=2))
 
