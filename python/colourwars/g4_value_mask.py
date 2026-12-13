@@ -106,9 +106,16 @@ def _resolve_segment(recorded: str, store: ExperimentStore, run_id: str) -> Path
 
 
 def run(root: Path, verify_segment_hash: bool = True, arm_filter: str | None = None,
-        pack_dir: Path | None = None) -> dict:
+        pack_dir: Path | None = None, *, arms: tuple = ARMS, namespace: str = NAMESPACE,
+        purpose: str | None = None, hypothesis: str | None = None,
+        read_mode: str = "mmap") -> dict:
+    """`arms`/`namespace`/`purpose`/`hypothesis` exist so follow-up diagnostics
+    (g4_followup.py) reuse this exact training path instead of a copy of it.
+    Their defaults reproduce G4 stage 1 exactly. An arm may carry its own
+    "seed"; without one it uses SEED, as every stage-1 arm does."""
     store = ExperimentStore(root)
-    base = root / "diagnostics" / NAMESPACE
+    base = root / "diagnostics" / namespace
+    regime = f"diagnostic-{namespace}"
 
     state = store.load_run_state(RUN_ID)
     if state is None:
@@ -142,9 +149,9 @@ def run(root: Path, verify_segment_hash: bool = True, arm_filter: str | None = N
     # previous attempt got as far as declaring its manifest would mean
     # deleting a declared-before-execution record to make progress, which is
     # exactly the kind of provenance edit this store exists to prevent.
-    selected = [a for a in ARMS if arm_filter in (None, "all", a["arm"])]
+    selected = [a for a in arms if arm_filter in (None, "all", a["arm"])]
     if not selected:
-        raise ValueError(f"no arm matches {arm_filter!r}; choose from {[a['arm'] for a in ARMS]} or 'all'")
+        raise ValueError(f"no arm matches {arm_filter!r}; choose from {[a['arm'] for a in arms]} or 'all'")
     pending = [(a, base / f"{a['label']}.pt") for a in selected
                if not (base / f"{a['label']}.pt").exists()]
     already = [a["arm"] for a in selected if (base / f"{a['label']}.pt").exists()]
@@ -162,15 +169,15 @@ def run(root: Path, verify_segment_hash: bool = True, arm_filter: str | None = N
     manifest = {
         "schema_version": 1, "diagnostic_only": True, "promotion_eligible": False,
         "official_lineage": False, "declared_before_execution": True,
-        "purpose": "G4 stage 1: value-loss masking ablation (see G4_PREREGISTRATION.md)",
-        "hypothesis": ("pure-2p value targets leave slots n..MAX_PLAYERS-1 identically zero while "
+        "purpose": purpose or "G4 stage 1: value-loss masking ablation (see G4_PREREGISTRATION.md)",
+        "hypothesis": hypothesis or ("pure-2p value targets leave slots n..MAX_PLAYERS-1 identically zero while "
                        "train_epoch's mean-reduced MSE averages over all of them, halving the "
                        "effective weight on live value signal and spending value-head capacity on "
                        "a constant-zero objective"),
         "parent": {k: parent[k] for k in ("model_id", "model_content_hash", "checkpoint_content_hash")},
         "official_g3": {k: official[k] for k in ("model_id", "model_content_hash", "checkpoint_content_hash")},
         "control_arm": CONTROL,
-        "arms": [dict(a) for a in ARMS],
+        "arms": [dict(a) for a in arms],
         "replay": {"path": str(segment.resolve()), "recorded_path": official["replay_metadata"]["segments"][0],
                    "games": GAMES, "positions": POSITIONS, "sha256": expected_hash,
                    "sha256_verified": bool(verify_segment_hash), "two_player_only": True},
@@ -178,8 +185,9 @@ def run(root: Path, verify_segment_hash: bool = True, arm_filter: str | None = N
         "training": {"epochs_per_arm": 1, "batch_size": 64, "learning_rate": LR, "seed": SEED,
                      "shuffle": True, "symmetry_augmentation": "random-on-access D4",
                      "optimizer": "Adam continuity from G1",
-                     "identical_to_control_except": "value loss only"},
-        "outputs": [str((base / f"{a['label']}.pt").resolve()) for a in ARMS],
+                     "identical_to_control_except": ("value loss only" if namespace == NAMESPACE
+                                                    else "see each arm's mask, scale and seed")},
+        "outputs": [str((base / f"{a['label']}.pt").resolve()) for a in arms],
         "created_at": time.time(),
     }
     reused_declaration = manifest_path.exists()
@@ -191,7 +199,7 @@ def run(root: Path, verify_segment_hash: bool = True, arm_filter: str | None = N
             if declared.get(field) != manifest[field]:
                 raise RuntimeError(f"declared manifest {field} differs from this run's - "
                                    "refusing to silently supersede a pre-declaration")
-        if [a["arm"] for a in declared.get("arms", [])] != [a["arm"] for a in ARMS]:
+        if [a["arm"] for a in declared.get("arms", [])] != [a["arm"] for a in arms]:
             raise RuntimeError("declared manifest arms differ from this run's")
         if declared["replay"]["sha256"] != manifest["replay"]["sha256"]:
             raise RuntimeError("declared manifest pins a different replay segment")
@@ -210,7 +218,7 @@ def run(root: Path, verify_segment_hash: bool = True, arm_filter: str | None = N
     pack_dir = pack_dir or segment.with_suffix(".packed")
     if pack_paths(pack_dir)["index"].exists():
         dataset_source = "packed-memmap"
-        dataset = PackedReplayDataset(pack_dir, symmetry_augment=True)
+        dataset = PackedReplayDataset(pack_dir, symmetry_augment=True, read_mode=read_mode)
         pack_index = dataset.index
         if pack_index["positions"] != POSITIONS or pack_index["games"] != GAMES:
             raise RuntimeError(f"packed replay counts {pack_index['games']}/{pack_index['positions']} "
@@ -259,9 +267,10 @@ def run(root: Path, verify_segment_hash: bool = True, arm_filter: str | None = N
 
         # Re-seeded per arm, so every arm draws the same shuffle order and the
         # same D4 augmentations as every other arm and as the A0 control.
-        random.seed(SEED); np.random.seed(SEED % 2**32); torch.manual_seed(SEED)
+        seed = arm.get("seed", SEED)
+        random.seed(seed); np.random.seed(seed % 2**32); torch.manual_seed(seed)
         if torch.cuda.is_available():
-            torch.cuda.manual_seed_all(SEED)
+            torch.cuda.manual_seed_all(seed)
         loader = DataLoader(dataset, batch_size=64, shuffle=True)
 
         started = time.time()
@@ -274,17 +283,18 @@ def run(root: Path, verify_segment_hash: bool = True, arm_filter: str | None = N
         current_state = {k: v.detach().cpu().clone() for k, v in net.state_dict().items()}
         distances = {"from_g1": movement(parent["model_state"], current_state)}
         bundle = make_checkpoint_bundle(
-            net=net, optimizer=opt, run_id="diagnostic-g4-value-mask", attempt_id=1,
+            net=net, optimizer=opt, run_id=regime, attempt_id=1,
             learner_generation=1, parent=parent,
             training_config={"diagnostic_only": True, "promotion_eligible": False,
                 "official_lineage": False, "epochs_completed": 1, "batch_size": 64,
                 "symmetry_augment": True, "optimizer": "Adam",
-                "optimizer_continuity": "exact G1 state", "lr": LR, "seed": SEED,
+                "optimizer_continuity": "exact G1 state", "lr": LR, "seed": seed,
                 "arm": arm["arm"], "value_loss_mask": arm["value_loss_mask"],
                 "value_loss_scale": arm["value_loss_scale"], "intent": arm["intent"]},
             selfplay_config={"new_selfplay": False, "games": GAMES, "two_player_only": True,
                 "simulations": 100, "backend": "rust", "cap": 1200, "segment": str(segment.resolve()),
-                "dataset_source": dataset_source},
+                "dataset_source": dataset_source,
+                "packed_read_mode": read_mode if dataset_source == "packed-memmap" else None},
             evaluation_config={"diagnostic_only": True, "promotion_eligible": False,
                 "player_count": 2, "simulations": 100, "cap": 1200, "paired_bootstrap": True},
             replay=replay, replay_metadata={"schema_version": 2, "game_count": GAMES,
@@ -296,18 +306,18 @@ def run(root: Path, verify_segment_hash: bool = True, arm_filter: str | None = N
                 "starting_adam_steps": starting_steps, "ending_adam_steps": _steps(opt),
                 "runtime_seconds": time.time() - started, "nan_inf": False,
                 "parameter_movement": distances},
-            training_regime="diagnostic-g4-value-mask-not-official",
-            active_run_regime="diagnostic-g4-value-mask-not-official",
+            training_regime=f"{regime}-not-official",
+            active_run_regime=f"{regime}-not-official",
             generation_label=arm["label"], parent_generation_label="G1", naming_series="EXP",
             schedule_iteration=55)
         bundle.update(diagnostic_only=True, promotion_eligible=False, official_lineage=False,
-                      two_player_only=True, regime_identifier="diagnostic-g4-value-mask")
+                      two_player_only=True, regime_identifier=regime)
         bundle["checkpoint_content_hash"] = checkpoint_content_hash(bundle)
         atomic_torch_write(out, bundle)
 
         snapshot = {"arm": arm["arm"], "model_id": arm["label"],
                     "value_loss_mask": arm["value_loss_mask"], "value_loss_scale": arm["value_loss_scale"],
-                    "model_content_hash": bundle["model_content_hash"],
+                    "seed": seed, "model_content_hash": bundle["model_content_hash"],
                     "checkpoint_content_hash": bundle["checkpoint_content_hash"],
                     "optimizer_steps": _steps(opt), "metric": metric,
                     "parameter_movement": distances, "path": str(out.resolve())}

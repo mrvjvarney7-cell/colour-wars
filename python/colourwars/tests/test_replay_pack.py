@@ -137,3 +137,34 @@ def test_index_records_provenance(tmp_path):
     assert on_disk["segment"] == str(path.resolve())
     assert set(on_disk["array_sha256"]) == {"states", "policies", "values"}
     assert on_disk["verified_games"], "the pack must record which games it checked against the objects"
+
+
+def test_file_read_mode_matches_mmap_and_objects(tmp_path):
+    """read_mode="file" only changes where pages live, never the bytes or the
+    RNG stream: batches must equal both the memmap path and the object path."""
+    import pickle
+    from torch.utils.data import DataLoader
+    path, games = _fake_segment(tmp_path)
+    flat = [e for game in games for e in game]
+    pack_segment(path, tmp_path / "packed", progress_every=0)
+
+    def batches(dataset):
+        random.seed(11); torch.manual_seed(11)
+        out = [tuple(t.clone() for t in b)
+               for b in DataLoader(dataset, batch_size=4, shuffle=True)]
+        return out, random.random()
+
+    file_ds = PackedReplayDataset(tmp_path / "packed", symmetry_augment=True, read_mode="file")
+    ref, ref_tail = batches(ReplayDataset(flat, symmetry_augment=True))
+    for ds in (PackedReplayDataset(tmp_path / "packed", symmetry_augment=True), file_ds,
+               pickle.loads(pickle.dumps(file_ds))):
+        got, tail = batches(ds)
+        assert tail == ref_tail
+        assert len(got) == len(ref)
+        for a, b in zip(ref, got):
+            for x, y in zip(a, b):
+                assert torch.equal(x, y)
+    with pytest.raises(IndexError):
+        file_ds[len(file_ds)]
+    with pytest.raises(ValueError):
+        PackedReplayDataset(tmp_path / "packed", read_mode="bogus")

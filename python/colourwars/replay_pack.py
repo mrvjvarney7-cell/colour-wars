@@ -184,7 +184,16 @@ class PackedReplayDataset(Dataset):
     training run sees or the RNG stream it consumes.
     """
 
-    def __init__(self, pack_dir: Path, symmetry_augment: bool = False):
+    def __init__(self, pack_dir: Path, symmetry_augment: bool = False, read_mode: str = "mmap"):
+        """`read_mode="file"` reads each row with an explicit seek+read instead of
+        indexing the memmap. The bytes are identical; the difference is where the
+        pages live. Random access through a 5 GB memmap pulls every touched page
+        into this process's working set, which on a 16 GB machine is enough to
+        trip low-memory handling. Plain reads land in the OS file cache instead,
+        which the OS counts as available and can drop at will."""
+        if read_mode not in ("mmap", "file"):
+            raise ValueError(f"unknown read_mode {read_mode!r}")
+        self.read_mode = read_mode
         paths = pack_paths(Path(pack_dir))
         self.index = json.loads(paths["index"].read_text(encoding="utf-8"))
         if self.index["pack_schema_version"] != PACK_SCHEMA_VERSION:
@@ -195,14 +204,46 @@ class PackedReplayDataset(Dataset):
         if not (len(self.states) == len(self.policies) == len(self.values) == self.index["positions"]):
             raise ValueError("packed arrays disagree with the index about position count")
         self.symmetry_augment = symmetry_augment
+        # Row layout for file mode, taken from the .npy headers the memmaps parsed.
+        self._layout = {}
+        for name, arr in (("states", self.states), ("policies", self.policies), ("values", self.values)):
+            if not arr.flags["C_CONTIGUOUS"] or arr.dtype != np.float32:
+                raise ValueError(f"{name}: file mode needs C-contiguous float32 rows")
+            row_shape = arr.shape[1:]
+            row_bytes = int(np.prod(row_shape, dtype=np.int64)) * arr.dtype.itemsize
+            self._layout[name] = (str(paths[name]), int(arr.offset), row_shape, row_bytes)
+        self._handles = {}
 
     def __len__(self) -> int:
         return self.index["positions"]
 
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        state["_handles"] = {}  # file handles do not pickle; reopened lazily
+        return state
+
+    def _read_row(self, name, idx):
+        path, offset, row_shape, row_bytes = self._layout[name]
+        handle = self._handles.get(name)
+        if handle is None:
+            handle = self._handles[name] = open(path, "rb", buffering=0)
+        handle.seek(offset + int(idx) * row_bytes)
+        buf = bytearray(row_bytes)
+        if handle.readinto(buf) != row_bytes:
+            raise IOError(f"short read of {name} row {idx}")
+        return np.frombuffer(buf, dtype=np.float32).reshape(row_shape)
+
     def __getitem__(self, idx):
-        state = np.array(self.states[idx], dtype=np.float32)
-        policy = np.array(self.policies[idx], dtype=np.float32)
-        value = np.array(self.values[idx], dtype=np.float32)
+        if not 0 <= int(idx) < len(self):
+            raise IndexError(idx)
+        if self.read_mode == "file":
+            state = self._read_row("states", idx)
+            policy = self._read_row("policies", idx)
+            value = self._read_row("values", idx)
+        else:
+            state = np.array(self.states[idx], dtype=np.float32)
+            policy = np.array(self.policies[idx], dtype=np.float32)
+            value = np.array(self.values[idx], dtype=np.float32)
         if self.symmetry_augment:
             rows, cols = state.shape[-2], state.shape[-1]
             sym = random.choice(valid_symmetries(rows, cols))
