@@ -192,3 +192,36 @@ policy targets and its write-up must say so.
 Process working set: after R0's epoch ends, and once partway through S1.
 Growth between arms means data is held across runs. Windows file-cache growth
 does not count. Logged every 5 minutes to `diagnostics/g4-followup/mem-watch.log`.
+
+## Addendum A: drift check (written 2026-12-13 after the R0/S1/S2 results, before R0B exists)
+
+Rule 1.3 returned drift (narrowly). Before bisecting code and data path, two
+cheap runs. These rules were committed before R0B was trained or any of the
+matches below were played.
+
+| id | candidate vs opponent | sims | openings | seed |
+|---|---|---|---|---|
+| r0b-vs-r0 | R0B (R0 repeated: seed 103002, same code and path) vs R0 | 100/100 | 300 | 114001 |
+| r0b-vs-g1 | R0B vs G1 | 100/100 | 100 (A0's openings) | 107001 |
+| a1-vs-r0 | A1 vs R0 (same December path) | 100/100 | 300 | 114002 |
+| a2-vs-r0 | A2 vs R0 | 100/100 | 300 | 114002 |
+
+SE per 600-game match ≈ 0.0188 (Rule 2's measured value). The single-match
+95% noise half-width is 1.96 × 0.0188 = 0.037.
+
+**A1. Nondeterminism vs drift.** Let n = |r0b-vs-r0 − 0.5|.
+- **n > 0.037, or R0B vs G1 ≥ 0.4625** (within 0.03 of E1's 0.4925): same-seed GPU
+  nondeterminism is large enough to explain R0 vs E1. **Drift is not
+  established.** The Rule 1.3 drift verdict is withdrawn, and every single-run
+  comparison in G4 is treated as needing ≥ 2 runs per recipe.
+- **Otherwise: drift stands.** Next is bisecting the code revision and data path
+  (object replay vs packed), one factor per run.
+
+**A2. Mask, on the same path.** For each of A1 and A2 against R0:
+- **Harm**: CI upper bound < 0.5.
+- **Benefit**: CI lower bound > 0.5.
+- **Null**: the CI includes 0.5.
+
+These replace the Rule 3 readings for A1/A2, which compared across paths. If A1
+is drift-free harm (CI below 0.5 here), A1's harm stands. Otherwise it is
+withdrawn.

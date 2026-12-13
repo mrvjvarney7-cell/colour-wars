@@ -97,12 +97,119 @@ the prereg's "Not absorbing / both ≥ 0.55" row applies (contradiction: no
 arm, check the CE design), and the home-advantage confound is the leading
 explanation.
 
+## First training run: R0, S1, S2 (judged by prereg v3, e9e27ba)
+
+Trained 13 Dec, 00:41–01:23, in one process with `--low-memory-reads`. Code is
+commit 08f4af3. Process memory stayed at 1.38–1.52 GB across all three arms.
+
+| Arm | Seed | Policy loss | Value loss (4-slot) | Adam steps | Runtime |
+|---|---|---|---|---|---|
+| E1 (Sept) | 103002 | 2.2390 | 0.4243 | 36,472 → 76,184 | 3,649 s |
+| R0 | 103002 | 2.2388 | 0.4243 | 36,472 → 76,184 | 866 s |
+| S1 | 203001 | 2.2393 | 0.4243 | 76,184 → 115,896* | 635 s |
+| S2 | 203002 | 2.2387 | 0.4242 | 115,896 → 155,608* | 614 s |
+
+\* Adam step counter leaked between arms in one process (fixed in 62582b2).
+Numerically inert: bias correction is 1.0 in float32 at all of these counts,
+and the losses match R0's. It is still a deviation from "exact G1 state" in the
+record.
+
+### Matches
+
+| Match | Games | Score | 95% CI | W/D/L |
+|---|---|---|---|---|
+| R0 vs G1 | 200 | 0.425 | 0.365–0.485 | |
+| S1 vs G1 | 200 | 0.41 | 0.345–0.475 | |
+| S2 vs G1 | 200 | 0.4125 | 0.3525–0.475 | |
+| R0 vs E1 | 600 | 0.463 | 0.425–0.5025 | 267/22/311 |
+| R0 vs S1 | 600 | 0.493 | 0.456–0.529 | 286/20/294 |
+| R0 vs S2 | 600 | 0.529 | 0.493–0.565 | 309/17/274 |
+| S1 vs S2 | 600 | 0.517 | 0.479–0.554 | 306/8/286 |
+| E1 raw vs G1 raw (0 sims) | 600 | 0.546 | 0.509–0.583 | 327/1/272 |
+| G3 raw vs G1 raw (0 sims) | 600 | 0.577 | 0.54–0.613 | 346/0/254 |
+
+Every 300-opening match had 300 distinct openings.
+
+### Rule 2: seed spread
+
+Seed-match gaps: −0.007, +0.029, +0.017. Per-opening sd 0.314–0.334, so
+SE = 0.0188.
+
+- **D = 0.029: SMALL.**
+- Noise-only reference at this SE: mean 0.025, 95th percentile 0.045. P(D ≥ 0.029
+  with no seed variance) = 0.32.
+- σ_gap² = 0.000039, so σ_gap = 0.006 (as defined in the prereg: variance of the
+  gap between two seeds).
+- **No seed variance is claimed.** D is what eval noise alone would produce.
+
+### Rule 1: does R0 reproduce A0?
+
+1. Config: **pass.**
+2. Losses: **pass** (−0.0002 policy, 0.0000 value).
+3. Strength: **fail**, so this counts as **DRIFT** as pre-registered.
+   - Head to head, R0 vs E1 = 0.463. |gap| 0.037 ≤ D + 0.03 = 0.059: passes.
+   - Against G1, R0 is 0.0675 below E1's 0.4925. The limit is max(range of
+     R0/S1/S2 = 0.015, 0.06) = 0.06: fails.
+
+The prereg requires both parts. The fail is marginal (0.0675 against 0.06), and
+the indirect comparison has SE ≈ 0.045. But all three December seeds sit at
+0.41–0.425 against G1, against E1's 0.4925, and the direct match points the same
+way (0.463, CI touching 0.5). Read plainly: December's training path produces
+models about 0.04–0.07 weaker than September's E1. The alternative is that E1 was
+a favourable draw of GPU nondeterminism. With σ_gap ≈ 0.006 that looks unlikely
+but cannot be ruled out: R0 vs E1 is 1.85 SE from 0.5.
+
+### Rule 3: A1/A2 verdicts
+
+Literal reading: D is SMALL, and 0.074 > 1.96 · √(SE² + σ_gap²) = 0.039, so
+**A1's harm stands** and A2 is null.
+
+**Caveat:** Rule 3 did not anticipate drift. A1 vs A0 compares December-path A1
+with September E1, and R0 vs E1 shows that path difference alone is worth about
+−0.037. Netting that out leaves about −0.037 for the mask, which is not clearly
+non-zero. A1 vs R0 (same path) is the clean test, and it has not been run.
+**A1's harm is recorded as standing under the rule, but confounded by drift.**
+
+### Gate 4b: absorption
+
+- Primary (cross-entropy, above): not absorbing, with the home-advantage caveat.
+- Confirmation: e = 0.546 (CI 0.509–0.583) and g = 0.577 (CI 0.54–0.613), so
+  P = 0.561. Both children's raw policies beat G1's raw policy. Their CIs
+  exclude 0.5.
+- **No row of the prereg table matches.** It is "not absorbing", with g ≥ 0.55
+  but e = 0.546 just under 0.55, and P above 0.45. It is closest to the
+  "contradiction" row (no arm, check the CE design). Together with the
+  exploratory CE on other sources, the evidence favours partial absorption by the
+  policy head, with the children still losing once search is added. That points
+  at the value head or its interplay with search, which is V1's territory. This is
+  a reading, not a rule outcome.
+
+### Frozen scoring with the seeds (`frozen-scoring-with-seeds.json`)
+
+| Model | Policy log-loss Δ vs G1 | Value MSE Δ vs G1 |
+|---|---|---|
+| R0 | −0.0101 | +0.0001 |
+| S1 | −0.0065 | −0.0047 |
+| S2 | −0.0019 | +0.0006 |
+
+The same recipe with three seeds spans 0.008 in policy log-loss and 0.005 in value
+MSE. That is as wide as the spread between E1–E4, A1 and A2. Held-out loss
+differences of that size are seed noise, not arm effects.
+
+### What the prereg selects next
+
+**Drift row: no new arm. Bisect the drift first** (data path, code revision).
+Candidates:
+- Code: E1 ran at a dirty `e685425`; R0 runs at 08f4af3.
+- Data path: objects for E1, packed file reads for R0. Batches are proven
+  identical on a fake segment, and losses match to 0.0002.
+- Driver: September's driver is unknown; today's is 610.88.
+
+The cheapest discriminator is a second R0 seed-103002 run. If it lands near E1,
+E1 was nondeterminism, not drift. Then A1 vs R0 directly, to settle the mask
+without the path confound.
+
 ## Not done
 
-- First training run: R0 (reproduce E1), S1, S2 (seed variance). R0 was stopped twice
-  by Claude Code's low-memory reaper with no checkpoint; S1/S2 never started. The
-  packed states file is 5.0 GB and shuffled reads touch all of it on a 16 GB machine.
-- R0/S1/S2 vs G1, r0-vs-a0, the three seed-vs-seed matches, frozen scoring with
-  R0/S1/S2, the raw-policy confirmation matches, and the arm the prereg selects.
-- R0/S1/S2 were restarted at 00:41 on 13 Dec with `--low-memory-reads`.
+- Drift bisection. A1 vs R0 direct.
 - Gate v2 is proposed (`GATE_V2_PROPOSAL.md`, `gate_v2.py`) but not adopted.
