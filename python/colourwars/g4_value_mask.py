@@ -25,6 +25,7 @@ Run with:
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import json
 import random
@@ -260,7 +261,14 @@ def run(root: Path, verify_segment_hash: bool = True, arm_filter: str | None = N
     for arm, out in pending:
         net = ColourWarsNet().to(device)
         opt = torch.optim.Adam(net.parameters(), lr=.001, weight_decay=1e-4)
-        load_into_training(parent, net, opt)
+        # Deep-copy G1's optimizer state per arm. Adam's load_state_dict keeps
+        # CPU `step` tensors by reference, so the previous arm's in-place step
+        # increments leaked into the shared parent dict: in one process, S1
+        # started at Adam step 76,184 instead of 36,472. (Numerically inert
+        # here - bias correction is 1.0 in float32 at either count - but each
+        # arm must start from exactly G1's state.)
+        load_into_training({**parent, "optimizer_state": copy.deepcopy(parent["optimizer_state"])},
+                           net, opt)
         for group in opt.param_groups:
             group["lr"] = LR
         starting_steps = _steps(opt)
