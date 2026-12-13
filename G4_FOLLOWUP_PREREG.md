@@ -225,3 +225,11 @@ SE per 600-game match ≈ 0.0188 (Rule 2's measured value). The single-match
 These replace the Rule 3 readings for A1/A2, which compared across paths. If A1
 is drift-free harm (CI below 0.5 here), A1's harm stands. Otherwise it is
 withdrawn.
+
+## Addendum B: replicating the drift signal (written before r0b-vs-a0 is played)
+
+r0b-vs-a0: R0B vs E1, 100/100 sims, 300 openings, seed 115001 (fresh openings).
+- **CI upper < 0.5**: E1 is stronger than the December recipe. Drift is replicated.
+- **CI includes 0.5**: the drift signal did not replicate. The drift verdict is
+  downgraded to "not established", and pooled R0+R0B vs E1 is reported.
+- **CI lower > 0.5**: R0B beats E1, so the earlier signal was noise. Drift is withdrawn.
