@@ -1,8 +1,10 @@
 # G4 follow-up: pre-registered decision rules
 
 Version 1 was written 2026-12-13 00:45, while R0 was still training.
-Version 2 (this file) was revised about 01:00 after review, also before any R0,
-S1 or S2 checkpoint or result existed. Results go in `G4_FOLLOWUP_RESULTS.md`
+Version 2 was revised after review and committed as d97c03c at 00:50 UTC on
+13 Dec, before any R0, S1 or S2 checkpoint existed. Version 3 (this file) is a
+second review revision, also committed before any R0 checkpoint or any absorption
+result existed. Results go in `G4_FOLLOWUP_RESULTS.md`
 and are judged only by the rules below.
 
 ## What was already known when this was written
@@ -72,9 +74,11 @@ P(D > 0.04) ≈ 13%. D is always reported next to this reference. The SE is
 re-estimated from the seed matches' own per-opening sd, and the reference
 recomputed with it.
 
-**Seed sd estimate.** σ_seed² = max(0, mean of the three squared gaps − SE²),
-with SE from those same matches. This is the head-to-head spread attributable
-to seeds rather than to eval noise.
+**Seed spread, defined exactly.** σ_gap² = max(0, mean of the three squared
+gaps − SE²), with SE from those same matches. σ_gap² estimates the variance of
+the head-to-head score gap between two independently seeded models. If σ is the
+spread in a single model's strength (on the score scale), σ_gap² ≈ 2σ². Every rule
+in this file uses σ_gap as defined here, **not halved and not doubled**.
 
 - **SMALL**: D ≤ 0.04
 - **MIDDLE**: 0.04 < D < 0.07
@@ -82,7 +86,7 @@ to seeds rather than to eval noise.
 
 A MIDDLE result is **not** read as evidence of seed variance on its own. It
 falls in the noise-only range often enough (7–13%) to buy extra seeds, not to
-claim variance. Seed variance is claimed only if σ_seed > 0 and D exceeds the
+claim variance. Seed variance is claimed only if σ_gap > 0 and D exceeds the
 noise-only 95th percentile.
 
 ## Rule 3: are the A1/A2 verdicts still standing?
@@ -97,7 +101,7 @@ One caveat: A1 shares A0's seed (103002), while seed pairs differ in seed. So
 seed spread is an upper-bound stand-in for the non-mask variation between A1 and
 A0, which also includes cuDNN nondeterminism.
 
-- A1's **harm stands** only if 0.074 > 1.96 · √(SE² + σ_seed²) **and** D is SMALL.
+- A1's **harm stands** only if 0.074 > 1.96 · √(SE² + σ_gap²) **and** D is SMALL.
 - If D is MIDDLE or LARGE, the A1 harm is **withdrawn as undetermined**, whatever
   the inequality says. A2's null stands in every case (it is null either way),
   but is reported as "no effect detectable at this noise level".
@@ -113,22 +117,67 @@ targets already contain improvement the loop isn't absorbing, so H2 is wrong.
 not the next arm.** Version 1 of this file chose T1 after seeing 400 vs 100 = 0.935.
 That was a post-hoc reading of a case the rules didn't cover, and it is withdrawn.
 
-### Gate 4b: where absorption fails (eval only, runs after the seed matches)
+### Gate 4b: where absorption fails (no training)
 
-Let P = the mean of e1raw-vs-g1raw and g3raw-vs-g1raw (children's raw policy vs
-G1's raw policy, 0 sims both sides).
+Two readings. **Primary** is the cross-entropy check (no match noise).
+**Confirmation** is the raw-policy matches.
 
-| P | Reading | Next arm |
-|---|---|---|
-| ≥ 0.55 | The children's policy heads did absorb the targets, yet the children lose with search. The value head, or how it interacts with search, is the bottleneck. | **V1**: value-target arm. Value targets become a mix of game outcome and the search's root value (z/q mix 0.5), policy targets unchanged, same A0 recipe. |
-| ≤ 0.45 | The policy head failed to absorb even the 100-sim targets. | **P1**: absorption arm. Same targets; fix how the policy learns from them. LR 0.00035 with 2 epochs, so equal total step size and a smaller per-step change. |
-| between | Neither head clearly improved. Training on this data moves the net sideways. | **No new arm.** Report it, and revisit the data (replay window, cap) before spending GPU. |
+**Primary: policy fit to 100-sim targets.** On held-out positions from G1's own
+self-play (the G1 source of `heldout-2p-four-models.pt`), compute each net's raw
+policy cross-entropy against the 100-sim visit targets: CE_G1 and CE_E1. Also
+compute H, the targets' own entropy, which is the floor. Absorption fraction
+f = (CE_G1 − CE_E1) / (CE_G1 − H), with a game-level paired bootstrap CI
+(2,000 draws, seed 108001). G3's f is reported alongside.
+Already known when this was written: on the **pooled** four-source set, E1's
+policy CE is 0.0095 lower than G1's and G3's is 0.0122 lower. The G1-source
+subset, H and f had not been computed.
 
-**T1 is kept on file, not scheduled.** If it is ever run: the re-search network
-is **G1** (the parent every arm trains from), at 400 sims with the eval-time
-search settings (no root noise, temperature 1 on visit counts for the target).
-The **value targets stay G3's game outcomes**. T1 upgrades only the policy
-targets, and its write-up must say so.
+- **Absorbing**: f ≥ 0.10 and its CI excludes 0.
+- **Not absorbing**: the CI of f includes 0, or f < 0.
+- **Weak**: 0 < f < 0.10 with the CI excluding 0.
+
+**Confirmation: raw policy vs raw policy.** e = e1raw-vs-g1raw and
+g = g3raw-vs-g1raw, 0 sims both sides. With no search the games are
+deterministic given the opening, so each match is sized by **distinct
+openings**: 300 per match, deduplicated under D4 by
+`_generate_distinct_random_openings`, giving 600 games (two seats per opening).
+Each result's `distinct_opening_count` is reported and must equal 300. Below
+that, the match is resized, not read. e and g are reported **separately**, with
+P = mean(e, g) next to them.
+
+| Primary | e, g | Reading | Next arm |
+|---|---|---|---|
+| Absorbing | both ≥ 0.55 | The policy head learned; the children still lose with search. The value head or its interplay with search is the bottleneck. | **V1** |
+| Absorbing | otherwise | The policy fits better but doesn't play better raw. Policy fit isn't strength here. | **V1**, reported with this caveat |
+| Not absorbing | both ≤ 0.45, or P ≤ 0.45 | The policy head isn't taking in the 100-sim targets. | **P1**, then **P2** |
+| Not absorbing | both ≥ 0.55 | The readings contradict each other | No arm. Check the CE pipeline first. |
+| Weak | any | Partial absorption | No arm. Report, and decide with the seed results in hand. |
+| any | e ≥ 0.55, g ≤ 0.45 | One epoch on G3's data from G1 helps; G3's own lineage (G2 as parent, or its extra epochs) doesn't. Points at the G2→G3 step, not at either head. | No head arm. Compare against E2–E4 raw first. |
+| any | e ≤ 0.45, g ≥ 0.55 | G3's longer lineage absorbed what one epoch didn't | No head arm. Report it. |
+
+The split rows (the last two) take precedence over the rows above them.
+
+**Arms, defined now:**
+- **V1**: the value target becomes 0.5·z + 0.5·q, where z is the game result
+  and q is the root value of a 100-sim search. The replay stores only state,
+  visit policy and z (`TrainingExample`), so **q has to be computed**: G1
+  re-searches every G3 position at 100 sims with eval settings (no root noise),
+  and q is the root value for each live slot in the mover-relative convention
+  of z. Policy targets are unchanged. Same A0 recipe otherwise. That
+  re-search pass is the same machinery T1 needs, at 400 sims.
+- **P1**: policy target temperature. Visit targets are sharpened to τ = 0.5
+  (counts squared, renormalised). Everything else is the A0 recipe.
+- **P2**: policy-loss weight 2.0 with the A0 targets. Run if P1 is null.
+- **P-LR** (fallback, only if P1 and P2 are both null): LR 0.00035 for 2 epochs.
+
+**T1 stays a live candidate, not a dead one.** 0.95 for 100 sims over the raw
+policy and 0.935 for 400 over 100 say two things at once: the 100-sim targets hold
+improvement that training doesn't absorb, *and* much stronger targets exist. T1
+is not next under Rule 4a, but it is the designated follow-up once absorption
+works (any arm above passes its gate). T1's spec, if run: G1 does the re-search,
+at 400 sims with eval-time settings (no root noise, targets = visit counts at
+temperature 1). **Value targets stay G3's game outcomes**, so T1 upgrades only the
+policy targets and its write-up must say so.
 
 ### Seed protocol for the chosen arm
 
