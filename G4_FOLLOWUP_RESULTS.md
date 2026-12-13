@@ -266,8 +266,27 @@ be done cleanly on this machine:
 - **Code:** E1 ran on a dirty `e685425` whose sweep code was never committed, so
   it cannot be checked out.
 
+## Drift replication (prereg addendum B, 546a4e9)
+
+| Match | Games | Score | 95% CI | W/D/L |
+|---|---|---|---|---|
+| R0B vs E1 (fresh openings, seed 115001) | 600 | 0.4825 | 0.448–0.5175 | 276/27/297 |
+| Pooled R0 + R0B vs E1 | 1,200 | 0.473 | 0.447–0.499 | |
+
+The pooled row uses an opening-level bootstrap: 5,000 draws, seed 116001.
+
+**Verdict as pre-registered: the drift signal did not replicate.** The CI
+includes 0.5, so drift is downgraded to **not established**.
+
+As addendum B requires, the pooled estimate is reported: 0.473, with a CI just
+excluding 0.5. Read plainly, September's E1 may be slightly stronger than the
+December recipe, by about 0.027 head to head. That is too small to block
+anything at this power, and too small to explain the stage-1 deltas, which
+were null on the same path anyway.
+
 ## Not done
 
-- Drift bisection: blocked, see above. Needs a decision.
-- The next arm: the prereg's drift row blocks new arms until drift is resolved.
+- Drift: not established (addendum B). Bisection is no longer required; it is
+  also infeasible (see above).
+- The next arm (V1 by the gate-4b reading) and the new protocol: awaiting a decision.
 - Gate v2 is proposed (`GATE_V2_PROPOSAL.md`, `gate_v2.py`) but not adopted.
