@@ -209,7 +209,65 @@ The cheapest discriminator is a second R0 seed-103002 run. If it lands near E1,
 E1 was nondeterminism, not drift. Then A1 vs R0 directly, to settle the mask
 without the path confound.
 
+## Drift check (judged by prereg addendum A, b7fe0de)
+
+R0B is R0 repeated: seed 103002, code b7fe0de's tree, packed file reads.
+Policy loss 2.2389, value loss 0.4243, Adam 36,472 → 76,184. Hash `56628ccf…`
+(R0 was `c73a47d0…`), so training is not bit-reproducible even on the same
+code and seed.
+
+| Match | Games | Score | 95% CI | W/D/L |
+|---|---|---|---|---|
+| R0B vs R0 | 600 | 0.4875 | 0.452–0.523 | 286/13/301 |
+| R0B vs G1 | 200 | 0.3325 | 0.28–0.385 | |
+| A1 vs R0 | 600 | 0.473 | 0.4375–0.508 | 274/20/306 |
+| A2 vs R0 | 600 | 0.504 | 0.468–0.54 | 287/31/282 |
+
+All three 300-opening matches had 300 distinct openings.
+
+**A1 (nondeterminism vs drift): drift stands, as written.** n = 0.0125 ≤ 0.037,
+and R0B vs G1 = 0.3325 < 0.4625.
+
+**But R0B undermines the test that produced the drift verdict.** R0 and R0B are
+level head to head (0.4875), yet on the same 100 openings against G1 they score
+0.425 and 0.3325, a 0.09 swing between near-identical models. Across the four
+December runs of the A0 recipe (R0, R0B, S1, S2), scores vs G1 range from 0.3325
+to 0.425. That 0.0925 range is wider than the 0.0675 by which R0 fell short of E1.
+Had R0B been in Rule 1.3's range, part (b) would have passed. That is
+exploratory: the rule fixed the range over R0/S1/S2. **200-game scores against G1
+are far noisier between models than their bootstrap CI suggests** (the CI covers
+opening sampling, not how the opponent interacts with a particular net). The
+only remaining drift evidence is R0 vs E1 = 0.463 (CI 0.425–0.5025), 1.85 SE
+from even.
+
+**A2 (mask on the same path): A1 is NULL, A2 is NULL.** A1 vs R0 = 0.473 and
+A2 vs R0 = 0.504, and both CIs include 0.5. **A1's harm is withdrawn**, as
+addendum A requires. H1 (the value-loss mask) shows no effect in either direction
+at this power (detectable effect about ±0.037).
+
+### Where G4 stands
+
+- H1 (mask): no effect detected at either scale on a clean, same-path comparison.
+- Seed spread of the A0 recipe: small head to head (σ_gap ≈ 0.006). The vs-G1
+  metric, however, swings about 0.09 between near-identical models.
+- Drift: stands under the rules, on a single direct match 1.85 SE from even.
+- G1 is a genuine peak, not a lucky one. No December child of G1 beats it.
+- Search adds a lot (100 ≫ raw, 400 ≫ 100). The children's raw policies beat
+  G1's (0.55–0.58), yet with search they lose to G1. That points at the value head
+  or its interplay with search (V1), as a reading rather than a rule outcome.
+
+### Bisection is not feasible as specified
+
+The prereg's drift row says bisect the code revision and data path. Neither can
+be done cleanly on this machine:
+- **Data path:** E1's object-replay path needs about 36 GB of commit for this
+  segment. It paged itself to a standstill on this 16 GB machine
+  (g4_value_mask.py comment), which is why the pack exists.
+- **Code:** E1 ran on a dirty `e685425` whose sweep code was never committed, so
+  it cannot be checked out.
+
 ## Not done
 
-- Drift bisection. A1 vs R0 direct.
+- Drift bisection: blocked, see above. Needs a decision.
+- The next arm: the prereg's drift row blocks new arms until drift is resolved.
 - Gate v2 is proposed (`GATE_V2_PROPOSAL.md`, `gate_v2.py`) but not adopted.
